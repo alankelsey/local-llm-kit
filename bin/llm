@@ -29,7 +29,8 @@ load_settings
 
 save_settings() {
   mkdir -p "$(dirname "$SETTINGS")"
-  python3 -c 'import json,sys; d={"model":sys.argv[1],"num_ctx":int(sys.argv[2]),"fallback_model":sys.argv[3]}; open(sys.argv[4],"w").write(json.dumps(d,indent=2)+"\n")' "$MODEL" "$NUM_CTX" "$FALLBACK" "$SETTINGS"
+  # keep any other keys (e.g. "openrouter") already in the file
+  python3 -c 'import json,os,sys; p=sys.argv[4]; d=json.load(open(p)) if os.path.exists(p) else {}; d=d if isinstance(d,dict) else {}; d.update(model=sys.argv[1],num_ctx=int(sys.argv[2]),fallback_model=sys.argv[3]); open(p,"w").write(json.dumps(d,indent=2)+"\n")' "$MODEL" "$NUM_CTX" "$FALLBACK" "$SETTINGS"
 }
 
 vram() {

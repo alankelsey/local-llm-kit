@@ -56,6 +56,17 @@ class OllamaReply:
     total_s: float
 
 
+@dataclass
+class StreamStats:
+    """Filled in by stream_ollama when the stream finishes."""
+
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    finish_reason: str | None = None
+    first_token_s: float | None = None
+    total_s: float = 0.0
+
+
 # --- classify ------------------------------------------------------------------
 
 
@@ -82,16 +93,21 @@ def classify(last_user_text: str, post: PostJson) -> Label:
 # --- call_ollama ---------------------------------------------------------------
 
 
-def call_ollama(
+def stream_ollama(
     base_url: str,
     model: str,
     messages: list[dict[str, Any]],
     timeout_first_token_s: float | None,
     stream: StreamJson,
+    stats: StreamStats,
     keep_alive: str | int = "60m",
     max_tokens: int = 1024,
-) -> OllamaReply:
-    """Stream a chat completion from an Ollama endpoint and aggregate the reply."""
+) -> Iterator[str]:
+    """Generator that yields non-empty text pieces from an Ollama streaming endpoint.
+
+    Records timing and token-count metadata into *stats* as the stream progresses.
+    Nothing is sent to the transport until the first ``next()`` call.
+    """
     body: dict[str, Any] = {
         "model": model,
         "messages": messages,
@@ -102,8 +118,7 @@ def call_ollama(
     }
 
     t0 = time.monotonic()
-    parts: list[str] = []
-    first: float | None = None
+    first_seen = False
     final: dict[str, Any] | None = None
 
     try:
@@ -112,14 +127,15 @@ def call_ollama(
                 raise BackendError("ollama-error", str(chunk["error"])[:200])
             text = (chunk.get("message") or {}).get("content") or ""
             if text:
-                parts.append(text)
-                if first is None:
-                    first = time.monotonic() - t0
+                if not first_seen:
+                    stats.first_token_s = time.monotonic() - t0
+                    first_seen = True
+                yield text
             if chunk.get("done"):
                 final = chunk
                 break
     except TimeoutError:
-        raise BackendError("first-token-timeout" if first is None else "stalled") from None
+        raise BackendError("first-token-timeout" if not first_seen else "stalled") from None
     except BackendError:
         raise
     except (OSError, httpx.HTTPError, ValueError):
@@ -128,14 +144,27 @@ def call_ollama(
     if final is None:
         raise BackendError("incomplete")
 
-    return OllamaReply(
-        content="".join(parts),
-        prompt_tokens=final.get("prompt_eval_count"),
-        completion_tokens=final.get("eval_count"),
-        finish_reason=final.get("done_reason"),
-        first_token_s=first,
-        total_s=time.monotonic() - t0,
-    )
+    stats.prompt_tokens = final.get("prompt_eval_count")
+    stats.completion_tokens = final.get("eval_count")
+    stats.finish_reason = final.get("done_reason")
+    stats.total_s = time.monotonic() - t0
+
+
+def call_ollama(
+    base_url: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    timeout_first_token_s: float | None,
+    stream: StreamJson,
+    keep_alive: str | int = "60m",
+    max_tokens: int = 1024,
+) -> OllamaReply:
+    """Stream a chat completion from an Ollama endpoint and aggregate the reply."""
+    stats = StreamStats()
+    parts = list(stream_ollama(base_url, model, messages, timeout_first_token_s, stream, stats,
+                               keep_alive=keep_alive, max_tokens=max_tokens))
+    return OllamaReply("".join(parts), stats.prompt_tokens, stats.completion_tokens, stats.finish_reason,
+                       stats.first_token_s, stats.total_s)
 
 
 # --- httpx transport implementations -------------------------------------------

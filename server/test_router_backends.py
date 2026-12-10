@@ -186,3 +186,52 @@ def test_call_ollama_errors_never_contain_message_text():
         with pytest.raises(BackendError) as ei:
             call_ollama(GPU_URL, GPU_MODEL, msgs, 8.0, stream)
         assert secret not in str(ei.value)
+
+
+# --- stream_ollama (R5a) ------------------------------------------------------
+
+from router_backends import StreamStats, stream_ollama  # noqa: E402
+
+
+def test_stream_ollama_is_lazy_and_yields_pieces():
+    stream = FakeStream(chunks("Hel", "lo", prompt=9, evals=2))
+    stats = StreamStats()
+    it = stream_ollama(GPU_URL, GPU_MODEL, MSGS, 8.0, stream, stats, keep_alive="60m", max_tokens=50)
+    assert stream.calls == []                      # nothing sent until the first next()
+    assert next(it) == "Hel"
+    assert stats.finish_reason is None and stats.completion_tokens is None
+    assert list(it) == ["lo"]
+    assert (stats.prompt_tokens, stats.completion_tokens, stats.finish_reason) == (9, 2, "stop")
+    assert stats.first_token_s is not None and stats.total_s >= stats.first_token_s
+    url, body, t = stream.calls[0]
+    assert body["stream"] is True and body["options"] == {"num_predict": 50} and t == 8.0
+
+
+def test_stream_ollama_skips_empty_pieces():
+    stream = FakeStream([{"message": {"content": ""}, "done": False}, *chunks("a", "", "b")])
+    assert list(stream_ollama(GPU_URL, GPU_MODEL, MSGS, 8.0, stream, StreamStats())) == ["a", "b"]
+
+
+def test_stream_ollama_first_token_timeout_on_first_next():
+    it = stream_ollama(GPU_URL, GPU_MODEL, MSGS, 8.0, FakeStream(exc=TimeoutError(), exc_after=0), StreamStats())
+    with pytest.raises(BackendError) as ei:
+        next(it)
+    assert ei.value.kind == "first-token-timeout"
+
+
+def test_stream_ollama_stall_after_first_piece():
+    it = stream_ollama(GPU_URL, GPU_MODEL, MSGS, 8.0,
+                       FakeStream(chunks("a", "b"), exc=TimeoutError(), exc_after=1), StreamStats())
+    assert next(it) == "a"
+    with pytest.raises(BackendError) as ei:
+        next(it)
+    assert ei.value.kind == "stalled"
+
+
+def test_stream_ollama_incomplete_and_error_line():
+    with pytest.raises(BackendError) as ei:
+        list(stream_ollama(GPU_URL, GPU_MODEL, MSGS, 8.0, FakeStream([{"message": {"content": "x"}}]), StreamStats()))
+    assert ei.value.kind == "incomplete"
+    with pytest.raises(BackendError) as ei:
+        list(stream_ollama(GPU_URL, GPU_MODEL, MSGS, 8.0, FakeStream([{"error": "boom"}]), StreamStats()))
+    assert ei.value.kind == "ollama-error"

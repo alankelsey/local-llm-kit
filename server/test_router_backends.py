@@ -235,3 +235,91 @@ def test_stream_ollama_incomplete_and_error_line():
     with pytest.raises(BackendError) as ei:
         list(stream_ollama(GPU_URL, GPU_MODEL, MSGS, 8.0, FakeStream([{"error": "boom"}]), StreamStats()))
     assert ei.value.kind == "ollama-error"
+
+
+# --- tool calls (R6a) ---------------------------------------------------------
+
+from router_backends import openai_tool_calls, to_ollama_messages  # noqa: E402
+
+TOOLS = [{"type": "function", "function": {"name": "get_weather", "description": "weather",
+                                            "parameters": {"type": "object", "properties": {"location": {"type": "string"}}}}}]
+OAI_HISTORY = [
+    {"role": "system", "content": "be brief"},
+    {"role": "user", "content": "weather in Boise?"},
+    {"role": "assistant", "tool_calls": [{"id": "call_1", "type": "function",
+                                          "function": {"name": "get_weather", "arguments": "{\"location\": \"Boise\"}"}}]},
+    {"role": "tool", "tool_call_id": "call_1", "content": "Sunny, 41F"},
+]
+
+
+def test_to_ollama_messages_plain_messages_unchanged():
+    assert to_ollama_messages(MSGS) == MSGS
+    assert to_ollama_messages([{"role": "assistant", "content": None}]) == [{"role": "assistant", "content": ""}]
+
+
+def test_to_ollama_messages_converts_tool_history():
+    assert to_ollama_messages(OAI_HISTORY) == [
+        {"role": "system", "content": "be brief"},
+        {"role": "user", "content": "weather in Boise?"},
+        {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "get_weather", "arguments": {"location": "Boise"}}}]},
+        {"role": "tool", "content": "Sunny, 41F", "tool_name": "get_weather"},
+    ]
+
+
+def test_to_ollama_messages_bad_arguments_and_unknown_tool_id():
+    msgs = [{"role": "assistant", "content": "x", "tool_calls": [{"id": "a", "function": {"name": "f", "arguments": "{oops"}}]},
+            {"role": "tool", "tool_call_id": "zzz", "content": "r"}]
+    assert to_ollama_messages(msgs) == [
+        {"role": "assistant", "content": "x", "tool_calls": [{"function": {"name": "f", "arguments": {}}}]},
+        {"role": "tool", "content": "r"},
+    ]
+
+
+def test_to_ollama_messages_does_not_mutate_input():
+    import copy
+    before = copy.deepcopy(OAI_HISTORY)
+    to_ollama_messages(OAI_HISTORY)
+    assert OAI_HISTORY == before
+
+
+def test_openai_tool_calls():
+    calls = [{"id": "call_x", "function": {"index": 0, "name": "get_weather", "arguments": {"location": "Boise"}}},
+             {"function": {"name": "g", "arguments": "{\"a\": 1}"}}]
+    out = openai_tool_calls(calls, start=2)
+    assert out[0] == {"index": 2, "id": "call_x", "type": "function",
+                      "function": {"name": "get_weather", "arguments": "{\"location\": \"Boise\"}"}}
+    assert out[1]["index"] == 3 and out[1]["id"].startswith("call_") and out[1]["function"]["arguments"] == "{\"a\": 1}"
+
+
+def tool_chunks():
+    return [{"message": {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call_9", "function": {"index": 0, "name": "get_weather", "arguments": {"location": "Boise"}}}]},
+             "done": False},
+            {"message": {"role": "assistant", "content": ""}, "done": True, "done_reason": "stop",
+             "prompt_eval_count": 50, "eval_count": 12}]
+
+
+def test_stream_ollama_sends_tools_and_converted_messages():
+    stream = FakeStream(tool_chunks())
+    stats = StreamStats()
+    pieces = list(stream_ollama(GPU_URL, GPU_MODEL, OAI_HISTORY, 8.0, stream, stats, tools=TOOLS))
+    body = stream.calls[0][1]
+    assert body["tools"] == TOOLS
+    assert body["messages"] == to_ollama_messages(OAI_HISTORY)
+    assert pieces == []
+    assert stats.tool_calls == [{"index": 0, "id": "call_9", "type": "function",
+                                 "function": {"name": "get_weather", "arguments": "{\"location\": \"Boise\"}"}}]
+    assert (stats.prompt_tokens, stats.completion_tokens) == (50, 12)
+
+
+def test_stream_ollama_without_tools_sends_no_tools_key():
+    stream = FakeStream(chunks("a"))
+    list(stream_ollama(GPU_URL, GPU_MODEL, MSGS, 8.0, stream, StreamStats()))
+    assert "tools" not in stream.calls[0][1]
+    assert StreamStats().tool_calls == []
+
+
+def test_call_ollama_returns_tool_calls():
+    r = call_ollama(GPU_URL, GPU_MODEL, MSGS, 8.0, FakeStream(tool_chunks()), tools=TOOLS)
+    assert r.content == "" and r.tool_calls[0]["function"]["name"] == "get_weather"
+    assert call_ollama(GPU_URL, GPU_MODEL, MSGS, 8.0, FakeStream(chunks("a"))).tool_calls == ()

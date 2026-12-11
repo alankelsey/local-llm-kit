@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 Tier = Literal["cpu", "gpu", "openrouter"]
 Label = Literal["easy", "hard"]
@@ -19,6 +20,7 @@ class RouterConfig:
     reply_reserve: int = 1024        # tokens kept free for the answer
     chat_first_token_s: float = 8.0  # gpu chat: no first token by then -> give up on gpu
     cpu_easy_max_tokens: int = 512   # easy turns longer than this go to the gpu when it is idle
+    chat_gpu: bool = True            # False: chat never uses the gpu (paid, then cpu)
 
 
 @dataclass(frozen=True)
@@ -78,6 +80,15 @@ def choose_tier(inp: RouteInput, cfg: RouterConfig) -> Decision:
     if inp.source == "coder":
         return Decision("gpu", "coder")
 
+    if not cfg.chat_gpu:
+        if inp.label == "easy" and _fits_cpu(inp, cfg) and (inp.est_tokens <= cfg.cpu_easy_max_tokens or not inp.paid_ok):
+            return Decision("cpu", "easy")
+        if inp.paid_ok:
+            return Decision("openrouter", "paid")
+        if _fits_cpu(inp, cfg):
+            return Decision("cpu", "no-paid")
+        return Decision(None, "no-paid-too-long")
+
     if inp.label == "easy" and _fits_cpu(inp, cfg):
         if inp.est_tokens <= cfg.cpu_easy_max_tokens or inp.gpu_busy:
             return Decision("cpu", "easy")
@@ -105,3 +116,27 @@ def after_gpu_failure(inp: RouteInput, cfg: RouterConfig) -> Decision:
         return Decision("cpu", "gpu-failed-cpu")
 
     return Decision(None, "gpu-failed-no-paid")
+
+
+def router_config(settings: Mapping[str, Any]) -> RouterConfig:
+    """RouterConfig from settings["router"]; unknown keys and values of the wrong type are ignored."""
+    r = settings.get("router")
+    if not isinstance(r, dict):
+        return RouterConfig()
+
+    kwargs: dict[str, Any] = {}
+
+    for key in ("cpu_ctx", "gpu_ctx", "reply_reserve", "cpu_easy_max_tokens"):
+        v = r.get(key)
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            kwargs[key] = v
+
+    v = r.get("chat_first_token_s")
+    if (isinstance(v, int) or isinstance(v, float)) and not isinstance(v, bool) and v > 0:
+        kwargs["chat_first_token_s"] = float(v)
+
+    v = r.get("chat_gpu")
+    if isinstance(v, bool):
+        kwargs["chat_gpu"] = v
+
+    return RouterConfig(**kwargs)

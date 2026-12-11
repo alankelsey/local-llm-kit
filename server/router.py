@@ -28,7 +28,7 @@ from router_backends import (  # noqa: E402
     CPU_MODEL, CPU_URL, GPU_MODEL, GPU_URL, BackendError, OllamaReply,
     StreamStats, call_ollama, classify, httpx_post_json, httpx_stream_json, stream_ollama,
 )
-from router_rules import Decision, RouteInput, RouterConfig, after_gpu_failure, choose_tier, estimate_tokens  # noqa: E402
+from router_rules import Decision, RouteInput, RouterConfig, after_gpu_failure, choose_tier, estimate_tokens, router_config  # noqa: E402
 
 HOST = "127.0.0.1"
 PORT = 11440
@@ -630,7 +630,7 @@ def build_router(env=os.environ, home=Path.home()) -> Router:  # noqa: B008
             return stream_ollama(CPU_URL, CPU_MODEL, messages, t, httpx_stream_json, stats, keep_alive=-1, tools=tools)
         return stream_ollama(GPU_URL, GPU_MODEL, messages, t, httpx_stream_json, stats, keep_alive="60m", tools=tools)
 
-    return Router(RouterConfig(), _classify, ollama, paid_ok, paid_call, log, ollama_stream=ollama_stream)
+    return Router(router_config(_settings(root, env, home)), _classify, ollama, paid_ok, paid_call, log, ollama_stream=ollama_stream)
 
 
 def main() -> None:

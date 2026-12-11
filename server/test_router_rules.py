@@ -186,3 +186,66 @@ def test_easy_long_prompt_uses_cpu_while_gpu_busy():
 
 def test_easy_too_big_for_cpu_still_falls_through():
     assert route(chat(est=CPU_MAX + 1, label="easy")) == ("gpu", "hard-idle")
+
+
+# --- chat without the gpu (owner: voice uses cpu + OpenRouter, never the coder's 27b) ----
+
+from router_rules import router_config  # noqa: E402
+
+NOGPU = RouterConfig(chat_gpu=False, cpu_easy_max_tokens=1500)
+
+
+def nogpu(inp):
+    d = choose_tier(inp, NOGPU)
+    return d.tier, d.reason
+
+
+def test_chat_gpu_default_true():
+    assert CFG.chat_gpu is True
+
+
+def test_nogpu_easy_short_goes_to_cpu():
+    assert nogpu(chat(est=1500, label="easy", paid=True)) == ("cpu", "easy")
+
+
+def test_nogpu_easy_long_goes_to_paid():
+    assert nogpu(chat(est=1501, label="easy", paid=True)) == ("openrouter", "paid")
+
+
+def test_nogpu_easy_long_without_paid_stays_on_cpu():
+    assert nogpu(chat(est=1501, label="easy")) == ("cpu", "easy")
+
+
+def test_nogpu_hard_goes_to_paid_even_when_gpu_idle():
+    assert nogpu(chat(label="hard", paid=True)) == ("openrouter", "paid")
+    assert nogpu(chat(label=None, paid=True)) == ("openrouter", "paid")
+
+
+def test_nogpu_hard_without_paid_goes_to_cpu():
+    assert nogpu(chat(label="hard")) == ("cpu", "no-paid")
+    assert nogpu(chat(est=CPU_MAX, label="hard")) == ("cpu", "no-paid")
+
+
+def test_nogpu_too_big_for_cpu_without_paid_is_refused():
+    assert nogpu(chat(est=CPU_MAX + 1, label="hard")) == (None, "no-paid-too-long")
+    assert nogpu(chat(est=CPU_MAX + 1, label="easy")) == (None, "no-paid-too-long")
+
+
+def test_nogpu_does_not_change_coder_or_too_long_rules():
+    assert nogpu(coder()) == ("gpu", "coder")
+    assert nogpu(chat(est=GPU_MAX + 1, paid=True)) == ("openrouter", "too-long")
+    assert nogpu(chat(est=GPU_MAX + 1)) == (None, "too-long-no-paid")
+
+
+def test_router_config_from_settings():
+    assert router_config({}) == RouterConfig()
+    assert router_config({"router": "x"}) == RouterConfig()
+    assert router_config({"router": {"chat_gpu": False, "cpu_easy_max_tokens": 1500}}) == NOGPU
+    assert router_config({"router": {"chat_first_token_s": 5, "reply_reserve": 300}}) == \
+        RouterConfig(chat_first_token_s=5.0, reply_reserve=300)
+
+
+def test_router_config_ignores_bad_values_and_unknown_keys():
+    s = {"router": {"chat_gpu": "no", "cpu_easy_max_tokens": True, "cpu_ctx": -1, "gpu_ctx": 1.5,
+                    "chat_first_token_s": "8", "bogus": 1}}
+    assert router_config(s) == RouterConfig()

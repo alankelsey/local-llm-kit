@@ -1,0 +1,15 @@
+# Chat router on 127.0.0.1:11440 (server/router.py). Optional OpenRouter key: OPENROUTER_API_KEY=... in
+# ~/.config/local-llm/openrouter.env (mode 600); without it the paid route stays off.
+[Unit]
+Description=local-llm-kit chat router (:11440)
+After=network-online.target ollama-chat-cpu.service
+Wants=ollama-chat-cpu.service
+
+[Service]
+EnvironmentFile=-%h/.config/local-llm/openrouter.env
+ExecStart=%h/.local/bin/uv run --script %h/projects/local-llm-kit/server/router.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

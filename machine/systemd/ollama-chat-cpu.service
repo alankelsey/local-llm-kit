@@ -1,0 +1,21 @@
+# CPU-only Ollama on 127.0.0.1:11436 for the router's chat-cpu model (docs/ROUTER-SPEC.md).
+# It must not live in the main Ollama: loading the 27b at 262k evicts every other model there.
+[Unit]
+Description=CPU-only Ollama for chat-cpu (:11436)
+After=network-online.target
+
+[Service]
+Environment=OLLAMA_HOST=127.0.0.1:11436
+Environment=OLLAMA_MODELS=/usr/share/ollama/.ollama/models
+Environment=OLLAMA_NOPRUNE=1
+Environment=OLLAMA_CONTEXT_LENGTH=8192
+Environment=OLLAMA_KEEP_ALIVE=-1
+Environment=OLLAMA_VULKAN=0
+ExecStart=/usr/local/bin/ollama serve
+# Load chat-cpu right away so the first voice turn after boot doesn't wait for it.
+ExecStartPost=/bin/sh -c 'for i in $(seq 1 60); do curl -sf http://127.0.0.1:11436/api/version >/dev/null && break; sleep 1; done; curl -sf http://127.0.0.1:11436/api/generate -d "{\\"model\\":\\"chat-cpu\\",\\"keep_alive\\":-1}" >/dev/null || true'
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

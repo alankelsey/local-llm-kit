@@ -49,6 +49,7 @@ class Completion:
     content: str
     finish_reason: str | None
     usage: Usage
+    tool_calls: tuple[dict[str, Any], ...] = ()
 
 
 def api_key(env: Mapping[str, str]) -> str | None:
@@ -69,6 +70,7 @@ def build_body(
     messages: list[dict[str, Any]],
     max_tokens: int,
     max_price: dict[str, float] | None = None,
+    tools: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {
         "model": model,
@@ -78,6 +80,8 @@ def build_body(
     }
     if max_price is not None:
         body["provider"] = {"max_price": max_price}
+    if tools:
+        body["tools"] = tools
     return body
 
 
@@ -158,6 +162,12 @@ def parse_response(status: int, text: str) -> Completion:
     # Content (null-safe)
     content = (choice.get("message") or {}).get("content") or ""
 
+    # Tool calls
+    calls = (choice.get("message") or {}).get("tool_calls") or []
+    tool_calls = tuple(
+        {**tc, "index": tc.get("index", i)} for i, tc in enumerate(calls) if isinstance(tc, dict)
+    )
+
     # Usage
     u: dict[str, Any] = data.get("usage") or {}
     usage = Usage(
@@ -171,6 +181,7 @@ def parse_response(status: int, text: str) -> Completion:
         content=content,
         finish_reason=choice.get("finish_reason"),
         usage=usage,
+        tool_calls=tool_calls,
     )
 
 
@@ -190,6 +201,7 @@ def chat(
     max_tokens: int = 1024,
     timeout_s: float = 60.0,
     max_price: dict[str, float] | None = None,
+    tools: list[dict[str, Any]] | None = None,
 ) -> Completion:
     key = api_key(env)
     if key is None:
@@ -199,7 +211,7 @@ def chat(
         status, text = post(
             OPENROUTER_URL,
             build_headers(key),
-            build_body(model, messages, max_tokens, max_price),
+            build_body(model, messages, max_tokens, max_price, tools=tools),
             timeout_s,
         )
     except TimeoutError:

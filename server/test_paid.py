@@ -174,3 +174,13 @@ def test_call_paid_unexpected_exception_keeps_reservation(tmp_path):
     with pytest.raises(RuntimeError):
         call_paid(MSGS, CFG, ledger, KEY_ENV, FakePost(exc=RuntimeError("bug")), est_tokens=1000, caller="chat")
     assert ledger.spent_today() == pytest.approx(reserve_amount(CFG, 1000))
+
+
+def test_call_paid_passes_tools(tmp_path):
+    tools = [{"type": "function", "function": {"name": "get_weather"}}]
+    post = FakePost()
+    call_paid(MSGS, CFG, led(tmp_path), KEY_ENV, post, est_tokens=10, caller="chat", tools=tools)
+    assert post.calls[0][2]["tools"] == tools
+    post2 = FakePost()
+    call_paid(MSGS, CFG, led(tmp_path / "b"), KEY_ENV, post2, est_tokens=10, caller="chat")
+    assert "tools" not in post2.calls[0][2]

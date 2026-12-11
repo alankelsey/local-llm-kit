@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -54,6 +55,7 @@ class OllamaReply:
     finish_reason: str | None
     first_token_s: float | None
     total_s: float
+    tool_calls: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass
@@ -65,9 +67,62 @@ class StreamStats:
     finish_reason: str | None = None
     first_token_s: float | None = None
     total_s: float = 0.0
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
 
 
-# --- classify ------------------------------------------------------------------
+# --- classify (with tool-call helpers, R6a) ------------------------------------
+
+
+def _args_obj(args: Any) -> dict[str, Any]:
+    """OpenAI arguments (JSON string) -> object; bad JSON or non-dict -> {}."""
+    if isinstance(args, str):
+        try:
+            result = json.loads(args)
+        except ValueError:
+            return {}
+        return result if isinstance(result, dict) else {}
+    if isinstance(args, dict):
+        return args
+    return {}
+
+
+def to_ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """OpenAI chat messages -> Ollama /api/chat messages (new dicts; input untouched)."""
+    names: dict[str, str] = {}
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        entry: dict[str, Any] = {"role": m["role"], "content": m.get("content") or ""}
+        tool_calls = m.get("tool_calls")
+        if isinstance(tool_calls, list) and tool_calls:
+            converted: list[dict[str, Any]] = []
+            for tc in tool_calls:
+                fn = tc.get("function") or {}
+                name = fn.get("name", "")
+                converted.append({"function": {"name": name, "arguments": _args_obj(fn.get("arguments"))}})
+                if tc.get("id"):
+                    names[tc["id"]] = name
+            entry["tool_calls"] = converted
+        if m["role"] == "tool" and m.get("tool_call_id") in names:
+            entry["tool_name"] = names[m["tool_call_id"]]
+        out.append(entry)
+    return out
+
+
+def openai_tool_calls(calls: list[dict[str, Any]], start: int = 0) -> list[dict[str, Any]]:
+    """Ollama tool_calls -> OpenAI form with index (start, start+1, ...), id, type, and arguments as a JSON string."""
+    result: list[dict[str, Any]] = []
+    for i, call in enumerate(calls):
+        fn = call.get("function") or {}
+        args = fn.get("arguments")
+        arguments = args if isinstance(args, str) else json.dumps(args or {})
+        id_ = call.get("id") or "call_" + uuid.uuid4().hex[:8]
+        result.append({
+            "index": start + i,
+            "id": id_,
+            "type": "function",
+            "function": {"name": fn.get("name", ""), "arguments": arguments},
+        })
+    return result
 
 
 def classify(last_user_text: str, post: PostJson) -> Label:
@@ -102,6 +157,7 @@ def stream_ollama(
     stats: StreamStats,
     keep_alive: str | int = "60m",
     max_tokens: int = 1024,
+    tools: list[dict[str, Any]] | None = None,
 ) -> Iterator[str]:
     """Generator that yields non-empty text pieces from an Ollama streaming endpoint.
 
@@ -110,12 +166,14 @@ def stream_ollama(
     """
     body: dict[str, Any] = {
         "model": model,
-        "messages": messages,
+        "messages": to_ollama_messages(messages),
         "stream": True,
         "think": False,
         "keep_alive": keep_alive,
         "options": {"num_predict": max_tokens},
     }
+    if tools:
+        body["tools"] = tools
 
     t0 = time.monotonic()
     first_seen = False
@@ -131,6 +189,9 @@ def stream_ollama(
                     stats.first_token_s = time.monotonic() - t0
                     first_seen = True
                 yield text
+            calls = (chunk.get("message") or {}).get("tool_calls")
+            if calls:
+                stats.tool_calls.extend(openai_tool_calls(calls, start=len(stats.tool_calls)))
             if chunk.get("done"):
                 final = chunk
                 break
@@ -158,13 +219,14 @@ def call_ollama(
     stream: StreamJson,
     keep_alive: str | int = "60m",
     max_tokens: int = 1024,
+    tools: list[dict[str, Any]] | None = None,
 ) -> OllamaReply:
     """Stream a chat completion from an Ollama endpoint and aggregate the reply."""
     stats = StreamStats()
     parts = list(stream_ollama(base_url, model, messages, timeout_first_token_s, stream, stats,
-                               keep_alive=keep_alive, max_tokens=max_tokens))
+                               keep_alive=keep_alive, max_tokens=max_tokens, tools=tools))
     return OllamaReply("".join(parts), stats.prompt_tokens, stats.completion_tokens, stats.finish_reason,
-                       stats.first_token_s, stats.total_s)
+                       stats.first_token_s, stats.total_s, tool_calls=tuple(stats.tool_calls))
 
 
 # --- httpx transport implementations -------------------------------------------

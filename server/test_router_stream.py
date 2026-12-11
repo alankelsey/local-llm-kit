@@ -281,3 +281,56 @@ def test_stream_gpu_counter_released_on_unexpected_error():
     with pytest.raises(RuntimeError):
         r.handle_stream(req())
     assert r.gpu_in_flight() == 0
+
+
+# --- tool calls (R6b) ---------------------------------------------------------
+
+TOOLS = [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}}}]
+CALL = {"index": 0, "id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+
+
+class ToolStreamFakes(Fakes):
+    def __init__(self, label="easy", pieces=(), calls_back=()):
+        super().__init__(label=label)
+        self.seen_tools = []
+        self.pieces, self.calls_back = pieces, list(calls_back)
+
+    def ollama_stream(self, tier, msgs, t, stats, **kw):
+        self.seen_tools.append(kw.get("tools"))
+        self.calls.append((tier, t))
+
+        def g():
+            yield from self.pieces
+            stats.tool_calls.extend(self.calls_back)
+            stats.prompt_tokens, stats.completion_tokens, stats.finish_reason = 5, 2, "stop"
+
+        return g()
+
+
+def test_stream_tool_call_reply():
+    f = ToolStreamFakes(calls_back=[CALL])
+    status, headers, body = f.router().handle_stream(
+        {"messages": [{"role": "user", "content": "weather?"}], "tools": TOOLS, "stream": True})
+    evs = events(body)
+    assert f.seen_tools == [TOOLS]
+    assert evs[0]["choices"][0]["delta"] == {"role": "assistant", "content": ""}
+    tool_evs = [e for e in evs if isinstance(e, dict) and "tool_calls" in e["choices"][0]["delta"]]
+    assert len(tool_evs) == 1 and tool_evs[0]["choices"][0]["delta"]["tool_calls"] == [CALL]
+    assert evs[-2]["choices"][0]["finish_reason"] == "tool_calls"
+    assert evs[-1] == "DONE"
+
+
+def test_stream_text_then_tool_call():
+    f = ToolStreamFakes(pieces=("Let me check.",), calls_back=[CALL])
+    _, _, body = f.router().handle_stream({"messages": [{"role": "user", "content": "w?"}], "tools": TOOLS, "stream": True})
+    evs = events(body)
+    assert content(evs) == "Let me check."
+    order = [("tool" if "tool_calls" in e["choices"][0]["delta"] else "text") for e in evs[:-2] if isinstance(e, dict)]
+    assert order[-1] == "tool"
+    assert evs[-2]["choices"][0]["finish_reason"] == "tool_calls"
+
+
+def test_stream_without_tools_passes_no_tools_kw():
+    f = ToolStreamFakes(pieces=("hi",))
+    list(f.router().handle_stream(req())[2])
+    assert f.seen_tools == [None]

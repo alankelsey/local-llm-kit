@@ -1,0 +1,11 @@
+# chat-cpu: the router's CPU chat model (served by ollama-chat-cpu.service on :11436).
+# Owner choice 2026-12-11: abliterated, non-Qwen (Qwen drifted into Chinese). Granite 4.1 3B:
+# classify 8/8, no CJK, no refusals in a 10-reply voice test, ~0.07 s first token, ~31 tok/s on CPU.
+# Rebuild (models live in the system Ollama's store, so create it through the main Ollama):
+#   ollama pull huihui_ai/granite4.1-abliterated:3b
+#   ollama create chat-cpu -f machine/chat-cpu.Modelfile
+#   systemctl --user restart ollama-chat-cpu
+FROM huihui_ai/granite4.1-abliterated:3b
+PARAMETER num_ctx 8192
+PARAMETER num_gpu 0
+PARAMETER temperature 0.5

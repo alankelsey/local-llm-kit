@@ -47,8 +47,11 @@ The items below target those failure modes first.
   tag, cut-off reply) reports `MALFORMED: N block(s) could not be read`, instead of silently writing nothing.
 - **Stray tags refused:** a write or edit that adds lines that are exactly an output-format tag (`</search>`, `<replace>`, …)
   is refused. Seen in this PR: the model restarted a block halfway and the stray `</search>` / `<replace>` landed in the code.
-- **Fallback model before Claude:** when the configured model ends STUCK / STILL FAILING, `local_iterate` gives the
-  fallback model (default `qwen3.5:122b-a10b`) 3 more rounds, then hands off to Claude. Set `"fallback_model"` in
+- **Paid fallback before Claude (W07a, 2026-12-11):** when the configured model ends STUCK / STILL FAILING,
+  `local_iterate` first gives the paid OpenRouter coder (`coder_paid` in settings; `anthropic/claude-haiku-5.5` won the
+  bake-off in openrouter-pipeline `work/08-bakeoff-results-2026-12-11.md`) 2 rounds through the shared ledger.
+- **Local fallback model (now opt-in):** then, only if `fallback_model` is set, that model gets 3 more rounds, then
+  Claude. The default used to be `qwen3.5:122b-a10b`. Set `"fallback_model"` in
   `.dev/local-llm.json` or `LOCAL_FALLBACK_MODEL` (`""` = off); `local_iterate(fallback=False)` skips it per call.
   Note: `dev.sh model` rewrites the settings file without that key, so the default comes back.
 - `local_code(model=...)` picks the model per call; reports and metrics show the model that actually answered.

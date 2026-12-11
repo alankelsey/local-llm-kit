@@ -15,7 +15,8 @@ The project's checks, code map roots, import aliases and conventions file come f
   (~1 min). If Ollama isn't in spread mode / not running, ask the user to run `llm up` (may need sudo once).
 - Switch models with `llm model <name> [ctx]`, fallback with `llm fallback <name>|off`
   (machine-wide `~/.config/local-llm/settings.json`; a project `.dev/local-llm.json` overrides it). No MCP restart needed.
-- Only one model fits in VRAM at a time; the fallback (122B) is swapped in only when the default is STUCK.
+- `local_status` also shows the paid fallback (`coder_paid` in settings, an OpenRouter model) and today's spend
+  against the shared $5/day ledger. The local 122B fallback is opt-in (`llm fallback <name>`); only one model fits in VRAM.
 - `git checkout main && git pull --ff-only && git checkout -b prN-<slug>`.
 
 ## 1. Spec (in `.tasks/prN.md`, gitignored)
@@ -47,11 +48,15 @@ The project's checks, code map roots, import aliases and conventions file come f
   Keep the typecheck check in `checks` even when other files are mid-change (filter tests instead).
   Imports of target files (relative and configured aliases) are added to context automatically.
 - Big existing files (500+ lines): one explicitly placed edit per step. Whole-file rewrites of big files are slow
-  (16k output tokens) and the default model may run out of output budget; the fallback usually recovers.
+  (16k output tokens) and the default model may run out of output budget; the paid fallback usually recovers.
 - When the model also wrote the tests, check failing expectations before letting it "fix" code: it tends to bend
   correct implementations to match its own wrong tests.
-- STUCK / STILL FAILING → fallback model (3 rounds) → automatic Claude hand-off (`claude -p`, Sonnet, $1 cap,
-  edits limited to `target_files`). Pass `escalate=False` when failures are expected or the problem is the environment.
+- STUCK / STILL FAILING → paid OpenRouter coder (`coder_paid`, 2 rounds, reserved in the ledger; skipped with a logged
+  reason without key or budget) → local fallback model only if set (3 rounds) → automatic Claude hand-off (`claude -p`,
+  Sonnet, $1 cap, edits limited to `target_files`). `fallback=False` skips both fallbacks; pass `escalate=False` when
+  failures are expected or the problem is the environment.
+- Anchors must sit on the exact line next to each change: an anchor a few lines away fails a correct round as
+  "not edited near anchor", which burns the paid and Claude tiers for nothing.
 - Still failing → read the errors, find the root cause, sharpen the spec and re-run (missing helper, wrong
   expectation, unclear rule, bad anchor), or make a few-line fix. Never weaken tests to get green.
 

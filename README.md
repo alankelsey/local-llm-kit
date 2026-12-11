@@ -2,8 +2,8 @@
 
 A Claude Code plugin for one workflow: **Claude plans and verifies, a local model writes the code.**
 Claude writes the spec and the contract tests. A local Ollama model writes the implementation and fixes it until
-the project's checks pass. Claude then reviews, verifies and ships. If the local model gets stuck, a bigger local
-model takes over, and after that a capped Claude hand-off.
+the project's checks pass. Claude then reviews, verifies and ships. If the local model gets stuck, a cheap paid
+OpenRouter model takes two rounds (optional, within a $5/day spending ledger), and after that a capped Claude hand-off.
 
 ## What's in it
 | Part | What it does |
@@ -20,7 +20,9 @@ model takes over, and after that a capped Claude hand-off.
 git clone https://github.com/alankelsey/local-llm-kit ~/projects/local-llm-kit
 ln -s ~/projects/local-llm-kit/bin/llm ~/.local/bin/llm
 ollama pull qwen3.8:27b            # default coder (~29 GB with a 256k context)
-ollama pull qwen3.5:122b-a10b      # optional fallback (~56 GB); `llm fallback off` to skip
+# optional paid fallback: OPENROUTER_API_KEY=... in ~/.config/local-llm/openrouter.env (chmod 600), and in settings.json:
+#   "coder_paid": {"model": "anthropic/claude-haiku-5.5", "prompt_per_m": 0.10, "completion_per_m": 0.50}
+# optional local fallback instead/also: ollama pull qwen3.5:122b-a10b && llm fallback qwen3.5:122b-a10b
 llm up                             # spread Ollama over the GPUs (sudo once) and preload the model
 claude plugin marketplace add alankelsey/local-llm-kit
 claude plugin install local-llm-kit@local-llm-kit

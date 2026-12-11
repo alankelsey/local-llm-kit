@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -34,6 +35,22 @@ HOST = "127.0.0.1"
 PORT = 11440
 CPU_FIRST_TOKEN_S = 30.0
 MAX_BODY_BYTES = 8 * 1024 * 1024
+
+_CJK = re.compile(r"[぀-ヿ㐀-䶿一-鿿가-힯豈-﫿]")
+GUARD_MIN_CHARS = 12
+
+
+def _replay(pieces: list[str], rest: Iterator[str], err: BackendError | None) -> Iterator[str]:
+    """Yield pieces already read, then re-raise a pending error or continue the stream."""
+    yield from pieces
+    if err is not None:
+        raise err
+    yield from rest
+
+
+def has_cjk(text: str) -> bool:
+    """True when text contains Chinese, Japanese or Korean script."""
+    return bool(_CJK.search(text or ""))
 
 
 # --- validation -----------------------------------------------------------------
@@ -120,7 +137,7 @@ def _openai_body(
 
 
 def _completion_body(tier: str, reply: OllamaReply) -> dict[str, Any]:
-    """Build the response body from an OllamaReply."""
+    """Build the OpenAI-compatible completion body from a non-streaming OllamaReply."""
     tool_calls = getattr(reply, "tool_calls", ())
     if tool_calls:
         p = reply.prompt_tokens or 0
@@ -288,6 +305,11 @@ class Router:
             try:
                 kw = {"tools": tools} if tools else {}
                 reply = self.ollama("cpu", messages, CPU_FIRST_TOKEN_S, **kw)
+                if self._guarded(inp) and has_cjk(reply.content):
+                    d2 = self._language_fallback(d, inp)
+                    if d2.tier is None:
+                        return self._fail(d2.reason)
+                    return self._run(d2, inp, messages, tools)
                 return (200, "cpu", d.reason, _completion_body("cpu", reply))
             except BackendError:
                 return self._fail("cpu-failed")
@@ -328,6 +350,18 @@ class Router:
         """Build a 502 backend-error response."""
         body = {"error": {"message": reason, "type": "backend_error"}}
         return (502, None, reason, body)
+
+    def _language_fallback(self, d: Decision, inp: RouteInput) -> Decision:
+        """Where to go after a cpu chat reply came back in CJK script."""
+        if d.reason in ("cpu-retry-language", "paid-failed-cpu"):
+            return Decision(None, "wrong-language")
+        if inp.paid_ok:
+            return Decision("openrouter", "cpu-wrong-language")
+        return Decision("cpu", "cpu-retry-language")
+
+    def _guarded(self, inp: RouteInput) -> bool:
+        """True when the CJK language guard applies to this request."""
+        return inp.source == "chat" and self.cfg.cjk_guard
 
     def handle_stream(self, payload: Any) -> tuple[int, dict[str, str], Iterator[bytes] | dict[str, Any]]:
         """Process a streaming chat-completion request; returns (status, headers, body)."""
@@ -391,12 +425,34 @@ class Router:
         """Open a stream for the chosen tier; returns (status, tier, reason, result_tuple)."""
         if d.tier == "cpu":
             stats = StreamStats()
+            kw = {"tools": tools} if tools else {}
             try:
-                kw = {"tools": tools} if tools else {}
                 it = self.ollama_stream("cpu", messages, CPU_FIRST_TOKEN_S, stats, **kw)
-                first = next(it, None)
             except BackendError:
                 return self._fail("cpu-failed")
+
+            # Read until the guard has enough text to judge (or the answer ends / fails).
+            buf: list[str] = []
+            err: BackendError | None = None
+            try:
+                for piece in it:
+                    buf.append(piece)
+                    if not self._guarded(inp) or sum(len(p) for p in buf) >= GUARD_MIN_CHARS:
+                        break
+            except BackendError as e:
+                err = e
+            if not buf and err is not None:
+                return self._fail("cpu-failed")
+
+            if self._guarded(inp) and has_cjk("".join(buf)):
+                it.close()  # stop the cpu generation; nothing has been sent yet
+                d2 = self._language_fallback(d, inp)
+                if d2.tier is None:
+                    return self._fail(d2.reason)
+                return self._open_stream(d2, inp, messages, tools)
+
+            first = buf[0] if buf else None
+            it = _replay(buf[1:], it, err)
 
             def _noop_cpu() -> None:
                 pass

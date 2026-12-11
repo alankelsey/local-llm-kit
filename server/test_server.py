@@ -15,7 +15,7 @@ def test_settings_defaults_without_file_or_env(tmp_path, monkeypatch):
     monkeypatch.delenv("LOCAL_MODEL", raising=False)
     monkeypatch.delenv("LOCAL_NUM_CTX", raising=False)
     s = server._settings(tmp_path / "missing.json")
-    assert s == {"model": "qwen3.8:27b", "num_ctx": 262144, "fallback_model": "qwen3.5:122b-a10b"}
+    assert s == {"model": "qwen3.8:27b", "num_ctx": 262144, "fallback_model": ""}   # 122b is opt-in (W07a)
 
 
 def test_settings_env_overrides_defaults(tmp_path, monkeypatch):
@@ -556,3 +556,146 @@ def test_review_and_verify_use_the_configured_output_limit(tmp_path, monkeypatch
     monkeypatch.setattr(server, "_metric", lambda *a, **k: None)
     server.local_review(base="HEAD")
     assert seen == [40000, 40000]
+
+
+# --- W07a: paid coding fallback (OpenRouter) between the local model and Claude -------------
+
+from coder_paid import PaidConfig  # noqa: E402
+from openrouter import ProviderError  # noqa: E402
+
+PAID = PaidConfig(model="x/coder", prompt_per_m=1.0, completion_per_m=2.0, max_tokens=32768, timeout_s=600.0)
+
+
+def _fake_paid(monkeypatch, check_results, cfg=PAID, eligible=(True, ""), fallback_model="", paid_error=None):
+    results = iter(check_results)
+    calls = {"models": [], "escalate": 0}
+
+    def fake_code(*a, **k):
+        model = k.get("model")
+        if paid_error and model and model.startswith("openrouter:"):
+            raise paid_error
+        calls["models"].append(model)
+        return "edited: a.ts (1 edit)\nnotes: n"
+
+    monkeypatch.setattr(server, "ESCALATE", True)
+    monkeypatch.setattr(server, "local_code", fake_code)
+    monkeypatch.setattr(server, "_run_checks", lambda checks, tf: next(results))
+    monkeypatch.setattr(server, "_metric", lambda *a, **k: None)
+    monkeypatch.setattr(server, "_settings", lambda *a: {"model": "m", "num_ctx": 1, "fallback_model": fallback_model})
+    monkeypatch.setattr(server, "_paid_coder", lambda: (cfg, object()))
+    monkeypatch.setattr(server, "_paid_env", lambda: {"OPENROUTER_API_KEY": "k"})
+    monkeypatch.setattr(server, "paid_eligible", lambda c, env, led, est: eligible)
+
+    def fake_escalate(*a, **k):
+        calls["escalate"] += 1
+        return {"ok": True, "summary": "s", "cost_usd": 0.1, "turns": 1, "outside": []}
+
+    monkeypatch.setattr(server, "_escalate", fake_escalate)
+    return calls
+
+
+FAIL = (False, "Error: boom")
+
+
+def test_paid_fallback_runs_after_local_and_before_claude(monkeypatch):
+    # write; r1 fail, r2 same -> STUCK; paid: check fails, fix with paid, check passes
+    calls = _fake_paid(monkeypatch, [FAIL, FAIL, FAIL, (True, "")])
+    out = server.local_iterate("task", ["a.ts"], checks=["test"])
+    assert out.startswith("PASSED (paid model openrouter:x/coder)")
+    assert calls["models"] == [None, None, "openrouter:x/coder"]
+    assert calls["escalate"] == 0
+    assert "paid fallback: STUCK (same failures two rounds in a row) with m; handing over to openrouter:x/coder" in out
+
+
+def test_paid_fallback_gets_at_most_paid_rounds(monkeypatch):
+    calls = _fake_paid(monkeypatch, [FAIL, FAIL, FAIL, (False, "Error: other"), (False, "Error: third"), (True, "")])
+    out = server.local_iterate("task", ["a.ts"], checks=["test"])
+    assert calls["models"].count("openrouter:x/coder") == server.PAID_ROUNDS == 2
+    assert calls["escalate"] == 1 and out.startswith("PASSED (escalated to Claude)")
+
+
+def test_paid_then_122b_only_when_opted_in_then_claude(monkeypatch):
+    calls = _fake_paid(monkeypatch, [FAIL, FAIL, FAIL, FAIL, FAIL, FAIL, (True, "")], fallback_model="big")
+    out = server.local_iterate("task", ["a.ts"], checks=["test"])
+    assert calls["models"][:3] == [None, None, "openrouter:x/coder"]
+    assert "big" in calls["models"]
+    assert calls["models"].index("big") > calls["models"].index("openrouter:x/coder")
+
+
+def test_paid_not_configured_is_silent(monkeypatch):
+    calls = _fake_paid(monkeypatch, [FAIL, FAIL, (True, "")], cfg=None)
+    out = server.local_iterate("task", ["a.ts"], checks=["test"])
+    assert calls["models"] == [None, None] and "paid fallback" not in out
+    assert calls["escalate"] == 1
+
+
+def test_paid_not_eligible_is_logged_and_skipped(monkeypatch):
+    calls = _fake_paid(monkeypatch, [FAIL, FAIL, (True, "")], eligible=(False, "budget: $0.01 left today, needs $0.20"))
+    out = server.local_iterate("task", ["a.ts"], checks=["test"])
+    assert "paid fallback skipped (openrouter:x/coder): budget: $0.01 left today, needs $0.20" in out
+    assert calls["models"] == [None, None] and calls["escalate"] == 1
+
+
+def test_paid_provider_error_is_logged_and_claude_still_runs(monkeypatch):
+    calls = _fake_paid(monkeypatch, [FAIL, FAIL, FAIL, (True, "")], paid_error=ProviderError("rate-limit", "slow down", 429))
+    out = server.local_iterate("task", ["a.ts"], checks=["test"])
+    assert "paid fallback failed (openrouter:x/coder): rate-limit: slow down" in out
+    assert calls["escalate"] == 1
+
+
+def test_fallback_false_disables_paid_too(monkeypatch):
+    calls = _fake_paid(monkeypatch, [FAIL, FAIL, (True, "")])
+    server.local_iterate("task", ["a.ts"], checks=["test"], fallback=False)
+    assert calls["models"] == [None, None]
+
+
+def test_chat_routes_paid_models_to_openrouter(monkeypatch):
+    seen = {}
+
+    def fake_paid_chat(system, user, cfg, ledger, env, post, num_predict):
+        seen.update(system=system, user=user, cfg=cfg, num_predict=num_predict, env=env)
+        return {"model": "openrouter:x/coder", "message": {"content": "ok"}}
+
+    monkeypatch.setattr(server, "_paid_coder", lambda: (PAID, object()))
+    monkeypatch.setattr(server, "_paid_env", lambda: {"OPENROUTER_API_KEY": "k"})
+    monkeypatch.setattr(server, "paid_chat", fake_paid_chat)
+    monkeypatch.setattr(server.httpx, "post", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no ollama")))
+    data = server._chat("sys", "usr", model="openrouter:x/coder", num_predict=1234)
+    assert data["message"]["content"] == "ok"
+    assert (seen["system"], seen["user"], seen["cfg"], seen["num_predict"]) == ("sys", "usr", PAID, 1234)
+
+
+def test_chat_paid_model_without_config_raises(monkeypatch):
+    monkeypatch.setattr(server, "_paid_coder", lambda: (None, object()))
+    try:
+        server._chat("s", "u", model="openrouter:x/coder")
+    except ProviderError as e:
+        assert e.kind == "no-config"
+    else:
+        raise AssertionError("expected ProviderError")
+
+
+def test_paid_env_reads_key_file_when_env_has_none(tmp_path, monkeypatch):
+    f = tmp_path / "openrouter.env"
+    f.write_text("# comment\nOPENROUTER_API_KEY=sk-or-file\n")
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setattr(server, "OPENROUTER_ENV_FILE", f)
+    assert server._paid_env()["OPENROUTER_API_KEY"] == "sk-or-file"
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-env")
+    assert server._paid_env()["OPENROUTER_API_KEY"] == "sk-or-env"
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setattr(server, "OPENROUTER_ENV_FILE", tmp_path / "missing.env")
+    assert "OPENROUTER_API_KEY" not in server._paid_env()
+
+
+def test_status_shows_paid_fallback(monkeypatch):
+    class L:
+        cap_usd = 5.0
+        def spent_today(self): return 0.25
+        def remaining(self): return 4.75
+    monkeypatch.setattr(server, "_paid_coder", lambda: (PAID, L()))
+    monkeypatch.setattr(server.httpx, "get", lambda *a, **k: (_ for _ in ()).throw(server.httpx.HTTPError("down")))
+    out = server.local_status()
+    assert "paid fallback: openrouter:x/coder | today $0.25 spent, $4.75 left of $5.00" in out
+    monkeypatch.setattr(server, "_paid_coder", lambda: (None, L()))
+    assert "paid fallback: off" in server.local_status()

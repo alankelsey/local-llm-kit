@@ -9,6 +9,8 @@ Wants=ollama-chat-cpu.service
 EnvironmentFile=-%h/.config/local-llm/openrouter.env
 ExecStart=%h/.local/bin/uv run --script %h/projects/local-llm-kit/server/router.py
 Restart=always
+# uv exits 143 on SIGTERM; that is a clean stop, not a failure.
+SuccessExitStatus=143
 RestartSec=5
 
 [Install]

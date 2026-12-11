@@ -1,4 +1,5 @@
 # CPU-only Ollama on 127.0.0.1:11436 for the router's chat-cpu model (docs/ROUTER-SPEC.md).
+# The chat-cpu model itself is defined in machine/chat-cpu.Modelfile.
 # It must not live in the main Ollama: loading the 27b at 262k evicts every other model there.
 [Unit]
 Description=CPU-only Ollama for chat-cpu (:11436)

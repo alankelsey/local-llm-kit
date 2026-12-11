@@ -481,3 +481,37 @@ def test_tool_call_reply_json_shape():
     choice = body["choices"][0]
     assert choice["finish_reason"] == "tool_calls"
     assert choice["message"] == {"role": "assistant", "content": None, "tool_calls": [CALL]}
+
+
+# --- tool calls through the paid tier ------------------------------------------
+
+class PaidToolFakes(Fakes):
+    def __init__(self, calls_back=()):
+        super().__init__(label="hard", paid=True)
+        self.seen_kw = []
+        self.calls_back = tuple(calls_back)
+
+    def paid_call(self, msgs, est, caller, **kw):
+        self.seen_kw.append(kw)
+        self.calls.append(("openrouter", caller))
+        return Completion("g", "" if self.calls_back else "paid text", "tool_calls" if self.calls_back else "stop",
+                          Usage(9, 4, 0.001), tool_calls=self.calls_back)
+
+    def router(self, cfg=RouterConfig(chat_gpu=False)):
+        return super().router(cfg)
+
+
+def test_paid_tier_gets_tools_only_when_present():
+    f = PaidToolFakes()
+    f.router().handle({"messages": [{"role": "user", "content": "q"}], "tools": TOOLS})
+    f.router().handle({"messages": [{"role": "user", "content": "q"}]})
+    assert f.seen_kw == [{"tools": TOOLS}, {}]
+
+
+def test_paid_tool_call_json_reply():
+    f = PaidToolFakes(calls_back=[CALL])
+    status, headers, body = f.router().handle({"messages": [{"role": "user", "content": "weather?"}], "tools": TOOLS})
+    assert headers["X-Router-Tier"] == "openrouter; reason=paid"
+    choice = body["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    assert choice["message"] == {"role": "assistant", "content": None, "tool_calls": [CALL]}

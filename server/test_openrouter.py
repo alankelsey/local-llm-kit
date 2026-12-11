@@ -200,3 +200,35 @@ def test_key_never_appears_in_errors(post):
     assert KEY not in repr(ei.value)
     assert ei.value.__cause__ is None
     assert ei.value.__context__ is None or ei.value.__suppress_context__
+
+
+# --- tool calls ---------------------------------------------------------------
+
+TOOLS = [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}}}]
+
+
+def test_body_with_tools_only_when_given():
+    assert "tools" not in build_body("m", MSGS, 10, None)
+    assert "tools" not in build_body("m", MSGS, 10, None, tools=[])
+    assert build_body("m", MSGS, 10, None, tools=TOOLS)["tools"] == TOOLS
+
+
+def test_parse_tool_calls_adds_missing_index():
+    calls = [{"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}},
+             {"index": 5, "id": "c2", "type": "function", "function": {"name": "g", "arguments": "{\"a\":1}"}}]
+    text = json.dumps({"id": "g", "choices": [{"message": {"content": None, "tool_calls": calls},
+                                               "finish_reason": "tool_calls"}]})
+    c = parse_response(200, text)
+    assert c.content == "" and c.finish_reason == "tool_calls"
+    assert c.tool_calls[0]["index"] == 0 and c.tool_calls[0]["function"]["name"] == "get_weather"
+    assert c.tool_calls[1]["index"] == 5
+
+
+def test_parse_without_tool_calls_is_empty_tuple():
+    assert parse_response(200, ok_body()).tool_calls == ()
+
+
+def test_chat_sends_tools():
+    post = FakePost()
+    chat(MSGS, "m", env={"OPENROUTER_API_KEY": KEY}, post=post, tools=TOOLS)
+    assert post.calls[0][2]["tools"] == TOOLS

@@ -334,3 +334,23 @@ def test_stream_without_tools_passes_no_tools_kw():
     f = ToolStreamFakes(pieces=("hi",))
     list(f.router().handle_stream(req())[2])
     assert f.seen_tools == [None]
+
+
+def test_stream_paid_tool_call():
+    class F(Fakes):
+        def paid_call(self, msgs, est, caller, **kw):
+            self.calls.append(("openrouter", kw.get("tools")))
+            return Completion("g", "", "tool_calls", Usage(9, 4, 0.001), tool_calls=(CALL,))
+
+        def router(self):
+            return Router(RouterConfig(chat_gpu=False), self.classify, self.ollama, self.paid_ok, self.paid_call,
+                          log=self.logs.append, ollama_stream=self.ollama_stream)
+
+    f = F(label="hard", paid=True)
+    _, headers, body = f.router().handle_stream({"messages": [{"role": "user", "content": "w?"}], "tools": TOOLS, "stream": True})
+    evs = events(body)
+    assert headers["X-Router-Tier"] == "openrouter; reason=paid"
+    assert f.calls == [("openrouter", TOOLS)]
+    tool_evs = [e for e in evs if isinstance(e, dict) and "tool_calls" in e["choices"][0]["delta"]]
+    assert tool_evs[0]["choices"][0]["delta"]["tool_calls"] == [CALL]
+    assert evs[-2]["choices"][0]["finish_reason"] == "tool_calls"

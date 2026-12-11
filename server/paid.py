@@ -106,6 +106,7 @@ def call_paid(
     post: Post,
     est_tokens: int,
     caller: str,
+    tools: list[dict[str, Any]] | None = None,
 ) -> Completion:
     """Execute a paid OpenRouter call with ledger reservation and settlement."""
     amount = reserve_amount(cfg, est_tokens)
@@ -121,6 +122,7 @@ def call_paid(
             max_tokens=cfg.max_tokens,
             timeout_s=cfg.timeout_s,
             max_price={"prompt": cfg.prompt_per_m, "completion": cfg.completion_per_m},
+            tools=tools,
         )
     except ProviderError as e:
         ledger.settle(rid, 0.0 if e.kind in NO_CHARGE else None)

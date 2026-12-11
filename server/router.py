@@ -144,6 +144,24 @@ def _completion_body(tier: str, reply: OllamaReply) -> dict[str, Any]:
 
 def _paid_body(c: Any) -> dict[str, Any]:
     """Build the response body from a paid (OpenRouter) Completion."""
+    tool_calls = getattr(c, "tool_calls", ())
+    if tool_calls:
+        p = c.usage.prompt_tokens or 0
+        comp = c.usage.completion_tokens or 0
+        return {
+            "id": "router-" + uuid.uuid4().hex,
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": "openrouter",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": c.content or None, "tool_calls": list(tool_calls)},
+                    "finish_reason": "tool_calls",
+                }
+            ],
+            "usage": {"prompt_tokens": p, "completion_tokens": comp, "total_tokens": p + comp},
+        }
     return _openai_body("openrouter", c.content, c.finish_reason, c.usage.prompt_tokens, c.usage.completion_tokens)
 
 
@@ -295,7 +313,8 @@ class Router:
 
         if d.tier == "openrouter":
             try:
-                c = self.paid_call(messages, inp.est_tokens, inp.source)
+                kw = {"tools": tools} if tools else {}
+                c = self.paid_call(messages, inp.est_tokens, inp.source, **kw)
                 return (200, "openrouter", d.reason, _paid_body(c))
             except ProviderError as e:
                 if inp.source == "chat" and inp.est_tokens + self.cfg.reply_reserve <= self.cfg.cpu_ctx:
@@ -415,7 +434,8 @@ class Router:
 
         if d.tier == "openrouter":
             try:
-                c = self.paid_call(messages, inp.est_tokens, inp.source)
+                kw = {"tools": tools} if tools else {}
+                c = self.paid_call(messages, inp.est_tokens, inp.source, **kw)
             except ProviderError as e:
                 if inp.source == "chat" and inp.est_tokens + self.cfg.reply_reserve <= self.cfg.cpu_ctx:
                     return self._open_stream(Decision("cpu", "paid-failed-cpu"), inp, messages, tools)
@@ -426,6 +446,7 @@ class Router:
                 completion_tokens=c.usage.completion_tokens,
                 finish_reason=c.finish_reason,
             )
+            stats.tool_calls.extend(getattr(c, "tool_calls", ()))
 
             def _noop_or() -> None:
                 pass
@@ -612,11 +633,11 @@ def build_router(env=os.environ, home=Path.home()) -> Router:  # noqa: B008
     def paid_ok(est: int) -> bool:
         return paid_ready(paid_config(_settings(root, env, home)), env, ledger, est)
 
-    def paid_call(messages: list[dict[str, Any]], est: int, caller: str) -> Any:
+    def paid_call(messages: list[dict[str, Any]], est: int, caller: str, **kw) -> Any:
         cfg = paid_config(_settings(root, env, home))
         if cfg is None:
             raise ProviderError("no-config", "openrouter is not configured")
-        return call_paid(messages, cfg, ledger, env, httpx_post, est, caller)
+        return call_paid(messages, cfg, ledger, env, httpx_post, est, caller, tools=kw.get("tools"))
 
     def log(rec: dict[str, Any]) -> None:
         print(json.dumps(rec), file=sys.stderr, flush=True)

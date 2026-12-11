@@ -1,0 +1,283 @@
+"""Contract tests for streaming in router.py (R5b in docs/ROUTER-SPEC.md). Fakes only."""
+
+import http.client
+import json
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+from openrouter import Completion, ProviderError, Usage  # noqa: E402
+from router import Router, make_server  # noqa: E402
+from router_backends import BackendError, OllamaReply  # noqa: E402
+from router_rules import RouterConfig  # noqa: E402
+
+CFG = RouterConfig()
+
+
+def gen(*pieces, prompt=5, evals=2, reason="stop", fail_after=None, fail_kind="stalled", fail_first=None):
+    """Build a fake ollama_stream: (tier, messages, first_token_s, stats) -> generator of pieces."""
+
+    def fake(tier, messages, first_token_s, stats):
+        if fail_first:
+            raise BackendError(fail_first)
+        for i, p in enumerate(pieces):
+            if fail_after is not None and i == fail_after:
+                raise BackendError(fail_kind)
+            yield p
+        stats.prompt_tokens, stats.completion_tokens, stats.finish_reason = prompt, evals, reason
+
+    return fake
+
+
+class Fakes:
+    def __init__(self, label="hard", paid=False):
+        self.label, self.paid = label, paid
+        self.calls: list[tuple] = []
+        self.logs: list[dict] = []
+        self.streams = {"cpu": gen("Hi", " there."), "gpu": gen("Deep", " answer.")}
+        self.paid_fn = lambda m, est, caller: Completion("g", "paid answer", "stop", Usage(8, 3, 0.001))
+
+    def classify(self, text):
+        return self.label
+
+    def ollama(self, tier, msgs, t):
+        raise AssertionError("non-streaming backend must not be used for stream requests")
+
+    def ollama_stream(self, tier, msgs, t, stats):
+        self.calls.append((tier, t))
+        return self.streams[tier](tier, msgs, t, stats)
+
+    def paid_ok(self, est):
+        return self.paid
+
+    def paid_call(self, msgs, est, caller):
+        self.calls.append(("openrouter", caller))
+        return self.paid_fn(msgs, est, caller)
+
+    def router(self):
+        return Router(CFG, self.classify, self.ollama, self.paid_ok, self.paid_call, log=self.logs.append,
+                      ollama_stream=self.ollama_stream)
+
+
+def req(text="hello", source=None):
+    body = {"messages": [{"role": "user", "content": text}], "stream": True}
+    if source:
+        body["source"] = source
+    return body
+
+
+def events(chunks) -> list:
+    """Decode SSE bytes into JSON objects; the final [DONE] becomes the string "DONE"."""
+    out = []
+    for raw in chunks:
+        text = raw.decode()
+        assert text.startswith("data: ") and text.endswith("\n\n")
+        payload = text[len("data: "):-2]
+        out.append("DONE" if payload == "[DONE]" else json.loads(payload))
+    return out
+
+
+def content(evs) -> str:
+    return "".join(e["choices"][0]["delta"].get("content", "") for e in evs if isinstance(e, dict) and e["choices"])
+
+
+# --- handle_stream ------------------------------------------------------------
+
+def test_stream_easy_on_cpu():
+    f = Fakes(label="easy")
+    status, headers, body = f.router().handle_stream(req())
+    assert status == 200 and headers["X-Router-Tier"] == "cpu; reason=easy"
+    evs = events(body)
+    assert evs[-1] == "DONE"
+    assert content(evs) == "Hi there."
+    first = evs[0]
+    assert first["object"] == "chat.completion.chunk" and first["model"] == "cpu"
+    assert first["choices"][0]["delta"] == {"role": "assistant", "content": "Hi"}
+    assert first["choices"][0]["finish_reason"] is None
+    last = evs[-2]
+    assert last["choices"][0]["delta"] == {} and last["choices"][0]["finish_reason"] == "stop"
+    assert last["usage"] == {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+    assert len({e["id"] for e in evs[:-1]}) == 1
+
+
+def test_stream_first_piece_is_fetched_before_returning():
+    f = Fakes(label="hard")
+    f.router().handle_stream(req())
+    assert f.calls == [("gpu", CFG.chat_first_token_s)]
+
+
+def test_stream_gpu_first_token_timeout_falls_back_to_cpu():
+    f = Fakes(label="hard")
+    f.streams["gpu"] = gen(fail_first="first-token-timeout")
+    status, headers, body = f.router().handle_stream(req())
+    assert status == 200 and headers["X-Router-Tier"] == "cpu; reason=gpu-failed-cpu"
+    assert content(events(body)) == "Hi there."
+    assert [c[0] for c in f.calls] == ["gpu", "cpu"]
+
+
+def test_stream_gpu_failure_before_first_piece_inside_generator_also_falls_back():
+    f = Fakes(label="hard")
+    f.streams["gpu"] = gen("x", fail_after=0, fail_kind="first-token-timeout")
+    _, headers, _ = f.router().handle_stream(req())
+    assert headers["X-Router-Tier"] == "cpu; reason=gpu-failed-cpu"
+
+
+def test_stream_gpu_counter_held_while_streaming_and_released_at_end():
+    f = Fakes(label="hard")
+    r = f.router()
+    status, headers, body = r.handle_stream(req())
+    assert r.gpu_in_flight() == 1
+    list(body)
+    assert r.gpu_in_flight() == 0
+
+
+def test_stream_gpu_counter_released_when_client_goes_away():
+    f = Fakes(label="hard")
+    r = f.router()
+    _, _, body = r.handle_stream(req())
+    next(body)
+    body.close()
+    assert r.gpu_in_flight() == 0
+
+
+def test_stream_gpu_counter_released_before_fallback():
+    f = Fakes(label="hard")
+    r = f.router()
+    seen = []
+    cpu = f.streams["cpu"]
+
+    def cpu_spy(tier, m, t, stats):
+        seen.append(r.gpu_in_flight())
+        return cpu(tier, m, t, stats)
+
+    f.streams["gpu"] = gen(fail_first="first-token-timeout")
+    f.streams["cpu"] = cpu_spy
+    _, _, body = r.handle_stream(req())
+    list(body)
+    assert seen == [0]
+
+
+def test_stream_mid_answer_failure_ends_with_error_finish():
+    f = Fakes(label="easy")
+    f.streams["cpu"] = gen("one", "two", "three", fail_after=2)
+    _, _, body = f.router().handle_stream(req())
+    evs = events(body)
+    assert content(evs) == "onetwo"
+    assert evs[-2]["choices"][0]["finish_reason"] == "error"
+    assert evs[-1] == "DONE"
+    assert [c[0] for c in f.calls] == ["cpu"]          # one answer per turn: no second tier after text was sent
+    assert f.logs[-1]["reason"] == "easy" and f.logs[-1]["error"] == "stalled"
+
+
+def test_stream_empty_answer():
+    f = Fakes(label="easy")
+    f.streams["cpu"] = gen()
+    status, _, body = f.router().handle_stream(req())
+    evs = events(body)
+    assert status == 200 and content(evs) == "" and evs[-1] == "DONE"
+    assert evs[0]["choices"][0]["delta"]["role"] == "assistant"
+
+
+def test_stream_paid_tier_sends_one_content_chunk():
+    f = Fakes(label="hard", paid=True)
+    f.streams["gpu"] = gen(fail_first="network")
+    status, headers, body = f.router().handle_stream(req())
+    assert headers["X-Router-Tier"] == "openrouter; reason=gpu-failed"
+    evs = events(body)
+    assert content(evs) == "paid answer"
+    assert evs[-2]["usage"] == {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}
+
+
+def test_stream_paid_failure_falls_back_to_cpu():
+    f = Fakes(label="hard", paid=True)
+    f.streams["gpu"] = gen(fail_first="network")
+
+    def boom(m, est, caller):
+        raise ProviderError("upstream", "down", 502)
+
+    f.paid_fn = boom
+    _, headers, body = f.router().handle_stream(req())
+    assert headers["X-Router-Tier"] == "cpu; reason=paid-failed-cpu"
+    assert content(events(body)) == "Hi there."
+
+
+def test_stream_refusal_and_failure_are_json_errors():
+    f = Fakes()
+    status, headers, body = f.router().handle_stream(req("x" * 4 * CFG.gpu_ctx))
+    assert status == 503 and body["error"]["type"] == "router_refused"
+    f2 = Fakes(label="easy")
+    f2.streams["cpu"] = gen(fail_first="network")
+    status, headers, body = f2.router().handle_stream(req())
+    assert status == 502 and headers["X-Router-Tier"] == "none; reason=cpu-failed"
+    assert body["error"]["type"] == "backend_error"
+
+
+def test_stream_invalid_request_is_400():
+    status, _, body = Fakes().router().handle_stream({"messages": [], "stream": True})
+    assert status == 400 and body["error"]["type"] == "invalid_request"
+
+
+def test_stream_log_written_once_at_the_end_without_text():
+    f = Fakes(label="easy")
+    _, _, body = f.router().handle_stream(req("my secret"))
+    assert f.logs == []
+    list(body)
+    assert len(f.logs) == 1
+    rec = f.logs[0]
+    assert (rec["tier"], rec["reason"], rec["status"], rec["stream"]) == ("cpu", "easy", 200, True)
+    assert "first_token_ms" in rec and "secret" not in json.dumps(rec)
+
+
+# --- HTTP ---------------------------------------------------------------------
+
+@pytest.fixture
+def server():
+    f = Fakes(label="easy")
+    srv = make_server(f.router(), "127.0.0.1", 0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield srv
+    srv.shutdown()
+    srv.server_close()
+
+
+def test_http_stream(server):
+    conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+    conn.request("POST", "/v1/chat/completions", body=json.dumps(req()), headers={"Content-Type": "application/json"})
+    resp = conn.getresponse()
+    assert resp.status == 200
+    assert resp.getheader("Content-Type") == "text/event-stream"
+    assert resp.getheader("X-Router-Tier") == "cpu; reason=easy"
+    raw = resp.read().decode()
+    conn.close()
+    blocks = [b + "\n\n" for b in raw.split("\n\n") if b]
+    evs = events([b.encode() for b in blocks])
+    assert content(evs) == "Hi there." and evs[-1] == "DONE"
+
+
+def test_http_non_stream_still_json(server):
+    conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+    body = {"messages": [{"role": "user", "content": "hi"}], "stream": False}
+    conn.request("POST", "/v1/chat/completions", body=json.dumps(body), headers={"Content-Type": "application/json"})
+    resp = conn.getresponse()
+    data = resp.read()
+    conn.close()
+    # the fixture's non-streaming ollama raises AssertionError -> 500, proving stream=False takes the JSON path
+    assert resp.status == 500 and resp.getheader("Content-Type") == "application/json"
+    assert json.loads(data)["error"]["type"] == "internal"
+
+
+def test_stream_gpu_counter_released_on_unexpected_error():
+    f = Fakes(label="hard")
+
+    def crash(tier, m, t, stats):
+        raise RuntimeError("bug")
+        yield  # pragma: no cover
+
+    f.streams["gpu"] = crash
+    r = f.router()
+    with pytest.raises(RuntimeError):
+        r.handle_stream(req())
+    assert r.gpu_in_flight() == 0

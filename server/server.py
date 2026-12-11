@@ -34,15 +34,22 @@ from escalation import (
     _outside_changes,
     _parse_claude_json,
 )
-from project import check_command, load_project, settings_path
+from coder_paid import coder_paid_config, is_paid_model, paid_chat, paid_eligible, paid_model_name
+from ledger import Ledger
+from openrouter import ProviderError, httpx_post
+from paid import PaidConfig, ledger_path
+from project import _settings as _project_settings, check_command, load_project, settings_path
 
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 # 256k context: ~29 GB for qwen3.8:27b, all on GPU (benchmark in docs/LOCAL_LLM_TOOLING.md).
 DEFAULT_MODEL = "qwen3.8:27b"
 DEFAULT_NUM_CTX = 262144
-DEFAULT_FALLBACK_MODEL = "qwen3.5:122b-a10b"
+DEFAULT_FALLBACK_MODEL = ""
 FALLBACK_ROUNDS = 3
+PAID_ROUNDS = 2
+PAID_EST_TOKENS = 50000  # budget check before a paid round; the real reservation uses the actual prompt
+OPENROUTER_ENV_FILE = Path.home() / ".config" / "local-llm" / "openrouter.env"
 NUM_PREDICT = int(os.environ.get("LOCAL_NUM_PREDICT", "32768"))
 TIMEOUT_S = float(os.environ.get("LOCAL_TIMEOUT_S", "1200"))
 # ~4 chars/token: 600k chars of context files is ~150k tokens, leaving room for output in a 256k window.
@@ -104,6 +111,25 @@ def _settings(path: Path | None = None) -> dict:
             pass
 
     return {"model": model, "num_ctx": num_ctx, "fallback_model": fallback_model}
+
+
+def _paid_env() -> dict[str, str]:
+    """os.environ, plus OPENROUTER_API_KEY from OPENROUTER_ENV_FILE when the environment has none (MCP servers don't get it)."""
+    env = dict(os.environ)
+    if not env.get("OPENROUTER_API_KEY", "").strip():
+        try:
+            for line in OPENROUTER_ENV_FILE.read_text(encoding="utf-8").splitlines():
+                key, sep, value = line.strip().partition("=")
+                if sep and key == "OPENROUTER_API_KEY" and value.strip():
+                    env["OPENROUTER_API_KEY"] = value.strip()
+        except OSError:
+            pass
+    return env
+
+
+def _paid_coder() -> tuple[PaidConfig | None, Ledger]:
+    """The paid coder config (settings "coder_paid", None when unset) and the shared spending ledger."""
+    return coder_paid_config(_project_settings(ROOT)), Ledger(ledger_path(os.environ, Path.home()))
 
 
 mcp = FastMCP("local-llm")
@@ -235,6 +261,11 @@ def _chat(
     num_predict: int = NUM_PREDICT,
     model: str | None = None,
 ) -> dict:
+    if is_paid_model(model):
+        cfg, ledger = _paid_coder()
+        if cfg is None:
+            raise ProviderError("no-config", "settings have no coder_paid block")
+        return paid_chat(system, user, cfg, ledger, _paid_env(), httpx_post, num_predict)
     s = _settings()
     body = {
         "model": model or s["model"],
@@ -291,6 +322,7 @@ def _metric(kind: str, data: dict, extra: dict | None = None) -> None:
         "out_tok": data.get("eval_count", 0),
         "wall_s": data.get("_wall_s", 0),
         "truncated": data.get("done_reason") == "length",
+        "cost_usd": data.get("_cost_usd"),
         **(extra or {}),
     }
     with (LOG_DIR / "metrics.jsonl").open("a") as f:
@@ -692,7 +724,7 @@ def local_iterate(
     skip_first_write: True to start by checking the files already on disk (fix-only mode).
     anchors: "path: exact existing line" spots the task must change; a round fails while one is untouched,
     and so does a round whose edits failed to apply or whose whole-file write was refused.
-    fallback: on STUCK / STILL FAILING, give the configured fallback model FALLBACK_ROUNDS more rounds first.
+    fallback: on STUCK / STILL FAILING, first the paid OpenRouter coder (settings "coder_paid", PAID_ROUNDS rounds, within the daily budget), then the local fallback model if set.
     escalate: on STUCK / STILL FAILING, hand the remaining failures to Claude Code (claude -p) once, then re-check.
     Each fix round sees the earlier rounds' errors and notes. If the same failure comes back twice in a row,
     the loop stops early with STUCK so Claude can step in instead of burning rounds.
@@ -714,13 +746,32 @@ def local_iterate(
         range(1, max_rounds + 1), None, log, history,
     )
     s = _settings()
+    next_round = max_rounds + 1
+    if not status.startswith("PASSED") and fallback:
+        cfg, ledger = _paid_coder()
+        if cfg is not None:
+            name = paid_model_name(cfg)
+            ok, why = paid_eligible(cfg, _paid_env(), ledger, PAID_EST_TOKENS)
+            if not ok:
+                log.append(f"paid fallback skipped ({name}): {why}")
+            else:
+                log.append(f"paid fallback: {status} with {s['model']}; handing over to {name}")
+                try:
+                    p_status, errors, report = _fix_rounds(
+                        task, target_files, context_files, checks, test_filter, anchors, originals, report,
+                        range(next_round, next_round + PAID_ROUNDS), name, log, history,
+                    )
+                    status = f"PASSED (paid model {name})" if p_status == "PASSED" else f"{p_status} (also with {name})"
+                except ProviderError as e:
+                    log.append(f"paid fallback failed ({name}): {e}")
+                next_round += PAID_ROUNDS
     fb = s.get("fallback_model", "")
     if not status.startswith("PASSED") and fallback and fb and fb != s["model"]:
         log.append(f"fallback: {status} with {s['model']}; handing over to {fb}")
         try:
             fb_status, errors, report = _fix_rounds(
                 task, target_files, context_files, checks, test_filter, anchors, originals, report,
-                range(max_rounds + 1, max_rounds + 1 + FALLBACK_ROUNDS), fb, log, history,
+                range(next_round, next_round + FALLBACK_ROUNDS), fb, log, history,
             )
             status = f"PASSED (fallback model {fb})" if fb_status == "PASSED" else f"{fb_status} (also with {fb})"
         except httpx.HTTPError as e:
@@ -886,10 +937,18 @@ def local_status() -> str:
     vram = "\n".join(_vram_lines()) or "(no amdgpu VRAM counters found)"
     s = _settings()
     fb = s.get("fallback_model") or "off"
+    cfg, ledger = _paid_coder()
+    paid_line = (
+        f"paid fallback: {paid_model_name(cfg)} | today ${ledger.spent_today():.2f} spent, "
+        f"${ledger.remaining():.2f} left of ${ledger.cap_usd:.2f}"
+        if cfg is not None
+        else "paid fallback: off (no coder_paid in settings)"
+    )
     sf = settings_path(ROOT)
     state = "present" if sf.exists() else "absent"
     return (
         f"configured model: {s['model']} num_ctx={s['num_ctx']} fallback={fb}\nsettings: {sf} ({state})\n"
+        + paid_line + "\n"
         + "\n".join(models) + "\n" + vram + f"\nproject: {ROOT} (config {'present' if (ROOT / '.claude/local-llm.json').exists() else 'defaults'})"
     )
 

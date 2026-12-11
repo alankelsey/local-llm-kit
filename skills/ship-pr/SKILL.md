@@ -52,7 +52,7 @@ The project's checks, code map roots, import aliases and conventions file come f
 - When the model also wrote the tests, check failing expectations before letting it "fix" code: it tends to bend
   correct implementations to match its own wrong tests.
 - STUCK / STILL FAILING → paid OpenRouter coder (`coder_paid`, 2 rounds, reserved in the ledger; skipped with a logged
-  reason without key or budget) → local fallback model only if set (3 rounds) → automatic Claude hand-off (`claude -p`,
+  reason without key or budget) → local fallback model (3 rounds) only when the paid budget is exhausted → automatic Claude hand-off (`claude -p`,
   Sonnet, $1 cap, edits limited to `target_files`). `fallback=False` skips both fallbacks; pass `escalate=False` when
   failures are expected or the problem is the environment.
 - Anchors must sit on the exact line next to each change: an anchor a few lines away fails a correct round as

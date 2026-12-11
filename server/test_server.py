@@ -2,10 +2,18 @@
 
 import json
 import sys
+
+import pytest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 import server  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _no_real_paid_coder(monkeypatch):
+    """Never reach the user's real coder_paid settings, key or ledger: tests that want paid set their own fake."""
+    monkeypatch.setattr(server, "_paid_coder", lambda: (None, object()))
 
 
 # --- _settings ---------------------------------------------------------------
@@ -614,12 +622,49 @@ def test_paid_fallback_gets_at_most_paid_rounds(monkeypatch):
     assert calls["escalate"] == 1 and out.startswith("PASSED (escalated to Claude)")
 
 
-def test_paid_then_122b_only_when_opted_in_then_claude(monkeypatch):
-    calls = _fake_paid(monkeypatch, [FAIL, FAIL, FAIL, FAIL, FAIL, FAIL, (True, "")], fallback_model="big")
+def test_122b_not_used_when_paid_ran_and_failed(monkeypatch):
+    calls = _fake_paid(monkeypatch, [FAIL, FAIL, FAIL, (False, "Error: other"), (False, "Error: third"), (True, "")],
+                       fallback_model="big")
     out = server.local_iterate("task", ["a.ts"], checks=["test"])
-    assert calls["models"][:3] == [None, None, "openrouter:x/coder"]
-    assert "big" in calls["models"]
-    assert calls["models"].index("big") > calls["models"].index("openrouter:x/coder")
+    assert "big" not in calls["models"]
+    assert "local fallback skipped (big): only used when the paid budget is exhausted" in out
+    assert calls["escalate"] == 1
+
+
+def test_122b_used_when_paid_budget_is_exhausted(monkeypatch):
+    calls = _fake_paid(monkeypatch, [FAIL, FAIL, FAIL, (True, "")], fallback_model="big",
+                       eligible=(False, "budget: $0.01 left today, needs $0.20"))
+    out = server.local_iterate("task", ["a.ts"], checks=["test"])
+    assert calls["models"] == [None, None, "big"]
+    assert out.startswith("PASSED (fallback model big)")
+
+
+@pytest.mark.parametrize("kind,status", [("budget", None), ("credits", 402)])
+def test_122b_used_when_openrouter_reports_no_money(monkeypatch, kind, status):
+    # r1 fail, r2 same -> STUCK; paid round: check fails, the paid call raises; 122b round: check fails, fix, passes
+    calls = _fake_paid(monkeypatch, [FAIL, FAIL, FAIL, FAIL, (True, "")], fallback_model="big",
+                       paid_error=ProviderError(kind, "out of money", status))
+    out = server.local_iterate("task", ["a.ts"], checks=["test"])
+    assert "big" in calls["models"] and out.startswith("PASSED (fallback model big)")
+
+
+def test_122b_not_used_on_other_paid_errors(monkeypatch):
+    calls = _fake_paid(monkeypatch, [FAIL, FAIL, FAIL, (True, "")], fallback_model="big",
+                       paid_error=ProviderError("rate-limit", "slow down", 429))
+    server.local_iterate("task", ["a.ts"], checks=["test"])
+    assert "big" not in calls["models"] and calls["escalate"] == 1
+
+
+def test_122b_not_used_when_paid_skipped_for_missing_key(monkeypatch):
+    calls = _fake_paid(monkeypatch, [FAIL, FAIL, (True, "")], fallback_model="big", eligible=(False, "no OPENROUTER_API_KEY"))
+    server.local_iterate("task", ["a.ts"], checks=["test"])
+    assert "big" not in calls["models"]
+
+
+def test_122b_as_before_when_no_paid_coder_configured(monkeypatch):
+    calls = _fake_paid(monkeypatch, [FAIL, FAIL, FAIL, (True, "")], cfg=None, fallback_model="big")
+    out = server.local_iterate("task", ["a.ts"], checks=["test"])
+    assert calls["models"] == [None, None, "big"] and out.startswith("PASSED (fallback model big)")
 
 
 def test_paid_not_configured_is_silent(monkeypatch):

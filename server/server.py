@@ -724,7 +724,7 @@ def local_iterate(
     skip_first_write: True to start by checking the files already on disk (fix-only mode).
     anchors: "path: exact existing line" spots the task must change; a round fails while one is untouched,
     and so does a round whose edits failed to apply or whose whole-file write was refused.
-    fallback: on STUCK / STILL FAILING, first the paid OpenRouter coder (settings "coder_paid", PAID_ROUNDS rounds, within the daily budget), then the local fallback model if set.
+    fallback: on STUCK / STILL FAILING, first the paid OpenRouter coder (settings "coder_paid", PAID_ROUNDS rounds, within the daily budget); the local fallback model if set runs only when no paid coder is configured or the paid budget is exhausted.
     escalate: on STUCK / STILL FAILING, hand the remaining failures to Claude Code (claude -p) once, then re-check.
     Each fix round sees the earlier rounds' errors and notes. If the same failure comes back twice in a row,
     the loop stops early with STUCK so Claude can step in instead of burning rounds.
@@ -747,12 +747,17 @@ def local_iterate(
     )
     s = _settings()
     next_round = max_rounds + 1
+    paid_configured = False
+    paid_budget_hit = False
     if not status.startswith("PASSED") and fallback:
         cfg, ledger = _paid_coder()
         if cfg is not None:
+            paid_configured = True
             name = paid_model_name(cfg)
             ok, why = paid_eligible(cfg, _paid_env(), ledger, PAID_EST_TOKENS)
             if not ok:
+                if why.startswith("budget"):
+                    paid_budget_hit = True
                 log.append(f"paid fallback skipped ({name}): {why}")
             else:
                 log.append(f"paid fallback: {status} with {s['model']}; handing over to {name}")
@@ -763,10 +768,14 @@ def local_iterate(
                     )
                     status = f"PASSED (paid model {name})" if p_status == "PASSED" else f"{p_status} (also with {name})"
                 except ProviderError as e:
+                    paid_budget_hit = e.kind in ("budget", "credits")
                     log.append(f"paid fallback failed ({name}): {e}")
                 next_round += PAID_ROUNDS
     fb = s.get("fallback_model", "")
-    if not status.startswith("PASSED") and fallback and fb and fb != s["model"]:
+    local_ok = not paid_configured or paid_budget_hit
+    if not status.startswith("PASSED") and fallback and fb and fb != s["model"] and not local_ok:
+        log.append(f"local fallback skipped ({fb}): only used when the paid budget is exhausted")
+    if not status.startswith("PASSED") and fallback and fb and fb != s["model"] and local_ok:
         log.append(f"fallback: {status} with {s['model']}; handing over to {fb}")
         try:
             fb_status, errors, report = _fix_rounds(

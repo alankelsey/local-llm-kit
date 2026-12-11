@@ -159,3 +159,30 @@ def test_after_gpu_failure_refuses_when_nothing_fits():
 def test_after_gpu_failure_never_sends_coder_to_cpu():
     assert after_gpu_failure(coder(), CFG) == Decision(None, "gpu-failed-no-paid")
     assert after_gpu_failure(coder(paid=True), CFG) == Decision("openrouter", "gpu-failed")
+
+
+# --- easy but long prompt (voice: system prompt + tools) ---------------------
+
+LONG = CFG.cpu_easy_max_tokens + 1
+
+
+def test_cpu_easy_max_tokens_default():
+    assert CFG.cpu_easy_max_tokens == 512
+
+
+def test_easy_short_prompt_stays_on_cpu():
+    assert route(chat(est=CFG.cpu_easy_max_tokens, label="easy")) == ("cpu", "easy")
+
+
+def test_easy_long_prompt_goes_to_idle_gpu():
+    assert route(chat(est=LONG, label="easy")) == ("gpu", "easy-long")
+    assert route(chat(est=LONG, label="easy", paid=True)) == ("gpu", "easy-long")
+
+
+def test_easy_long_prompt_uses_cpu_while_gpu_busy():
+    assert route(chat(est=LONG, label="easy", busy=True)) == ("cpu", "easy")
+    assert route(chat(est=LONG, label="easy", busy=True, paid=True)) == ("cpu", "easy")
+
+
+def test_easy_too_big_for_cpu_still_falls_through():
+    assert route(chat(est=CPU_MAX + 1, label="easy")) == ("gpu", "hard-idle")

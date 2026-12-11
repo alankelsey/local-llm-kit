@@ -18,6 +18,7 @@ class RouterConfig:
     gpu_ctx: int = 262144
     reply_reserve: int = 1024        # tokens kept free for the answer
     chat_first_token_s: float = 8.0  # gpu chat: no first token by then -> give up on gpu
+    cpu_easy_max_tokens: int = 512   # easy turns longer than this go to the gpu when it is idle
 
 
 @dataclass(frozen=True)
@@ -78,7 +79,10 @@ def choose_tier(inp: RouteInput, cfg: RouterConfig) -> Decision:
         return Decision("gpu", "coder")
 
     if inp.label == "easy" and _fits_cpu(inp, cfg):
-        return Decision("cpu", "easy")
+        if inp.est_tokens <= cfg.cpu_easy_max_tokens or inp.gpu_busy:
+            return Decision("cpu", "easy")
+        else:
+            return Decision("gpu", "easy-long")
 
     if not inp.gpu_busy:
         return Decision("gpu", "hard-idle")

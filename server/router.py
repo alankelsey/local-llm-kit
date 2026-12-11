@@ -48,11 +48,26 @@ def _validate(payload: Any, allow_stream: bool = False) -> str | None:
         return '"messages" must be a non-empty list'
     for m in msgs:
         if not isinstance(m, dict):
-            return 'each message must be an object with string "role" and "content"'
-        if not isinstance(m.get("role"), str):
+            return 'each message must be an object with a string "role"'
+        role = m.get("role")
+        if not isinstance(role, str):
             return 'each message must have a string "role"'
-        if not isinstance(m.get("content"), str):
-            return 'each message must have a string "content"'
+        if role == "assistant" and "tool_calls" in m:
+            tcs = m["tool_calls"]
+            if not isinstance(tcs, list) or len(tcs) == 0 or not all(isinstance(tc, dict) for tc in tcs):
+                return '"tool_calls" must be a non-empty list of objects'
+            content = m.get("content")
+            if content is not None and not isinstance(content, str):
+                return 'assistant "content" with tool_calls must be null or a string'
+        elif role == "tool":
+            if not isinstance(m.get("content"), str):
+                return 'tool message "content" must be a string'
+        else:
+            if not isinstance(m.get("content"), str):
+                return 'message "content" must be a string'
+    tools = payload.get("tools")
+    if tools is not None and not isinstance(tools, list):
+        return '"tools" must be a list'
     source = payload.get("source")
     if source is not None and source not in ("chat", "coder"):
         return '"source" must be "chat" or "coder"'
@@ -64,6 +79,11 @@ def _validate(payload: Any, allow_stream: bool = False) -> str | None:
         if stream_val:
             return "stream is not supported yet"
     return None
+
+
+def _tools(payload: Any) -> list | None:
+    """Return the tools list from payload, or None if absent/empty."""
+    return payload.get("tools") or None
 
 
 # --- body helpers -----------------------------------------------------------------
@@ -101,6 +121,24 @@ def _openai_body(
 
 def _completion_body(tier: str, reply: OllamaReply) -> dict[str, Any]:
     """Build the response body from an OllamaReply."""
+    tool_calls = getattr(reply, "tool_calls", ())
+    if tool_calls:
+        p = reply.prompt_tokens or 0
+        c = reply.completion_tokens or 0
+        return {
+            "id": "router-" + uuid.uuid4().hex,
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": tier,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": reply.content or None, "tool_calls": list(tool_calls)},
+                    "finish_reason": "tool_calls",
+                }
+            ],
+            "usage": {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c},
+        }
     return _openai_body(tier, reply.content, reply.finish_reason, reply.prompt_tokens, reply.completion_tokens)
 
 
@@ -144,7 +182,10 @@ class Router:
         """Extract fields, classify, build RouteInput, and choose tier (steps 2-5)."""
         source: str = payload.get("source", "chat")
         messages: list[dict[str, Any]] = payload["messages"]
-        est = sum(estimate_tokens(m["content"]) for m in messages)
+        tools = _tools(payload)
+        est = sum(estimate_tokens(m.get("content") or "") for m in messages)
+        if tools is not None:
+            est += estimate_tokens(json.dumps(tools))
 
         label: str | None = None
         if source == "chat":
@@ -202,7 +243,8 @@ class Router:
             return (503, headers, body)
 
         # 6. run the chosen tier
-        status, tier, reason, body = self._run(d, inp, messages)
+        tools = _tools(payload)
+        status, tier, reason, body = self._run(d, inp, messages, tools)
 
         # 7. headers
         headers = {"X-Router-Tier": f"{tier or 'none'}; reason={reason}"}
@@ -221,12 +263,13 @@ class Router:
         return (status, headers, body)
 
     def _run(
-        self, d: Decision, inp: RouteInput, messages: list[dict[str, Any]]
+        self, d: Decision, inp: RouteInput, messages: list[dict[str, Any]], tools: list | None = None
     ) -> tuple[int, str | None, str, dict[str, Any]]:
         """Execute the decision; returns (status, tier, reason, body)."""
         if d.tier == "cpu":
             try:
-                reply = self.ollama("cpu", messages, CPU_FIRST_TOKEN_S)
+                kw = {"tools": tools} if tools else {}
+                reply = self.ollama("cpu", messages, CPU_FIRST_TOKEN_S, **kw)
                 return (200, "cpu", d.reason, _completion_body("cpu", reply))
             except BackendError:
                 return self._fail("cpu-failed")
@@ -236,7 +279,8 @@ class Router:
                 self._gpu += 1
             try:
                 timeout = self.cfg.chat_first_token_s if inp.source == "chat" else None
-                reply = self.ollama("gpu", messages, timeout)
+                kw = {"tools": tools} if tools else {}
+                reply = self.ollama("gpu", messages, timeout, **kw)
                 return (200, "gpu", d.reason, _completion_body("gpu", reply))
             except BackendError:
                 pass
@@ -247,7 +291,7 @@ class Router:
             d2 = after_gpu_failure(inp, self.cfg)
             if d2.tier is None:
                 return self._fail(d2.reason)
-            return self._run(d2, inp, messages)
+            return self._run(d2, inp, messages, tools)
 
         if d.tier == "openrouter":
             try:
@@ -255,7 +299,7 @@ class Router:
                 return (200, "openrouter", d.reason, _paid_body(c))
             except ProviderError as e:
                 if inp.source == "chat" and inp.est_tokens + self.cfg.reply_reserve <= self.cfg.cpu_ctx:
-                    return self._run(Decision("cpu", "paid-failed-cpu"), inp, messages)
+                    return self._run(Decision("cpu", "paid-failed-cpu"), inp, messages, tools)
                 return self._fail(f"paid-failed-{e.kind}")
 
         # Unreachable for valid decisions
@@ -302,7 +346,8 @@ class Router:
             return (503, headers, body)
 
         # 6. open stream
-        status, tier, reason, result = self._open_stream(d, inp, messages)
+        tools = _tools(payload)
+        status, tier, reason, result = self._open_stream(d, inp, messages, tools)
         if status != 200:
             headers = {"X-Router-Tier": f"none; reason={reason}"}
             self.log({
@@ -322,13 +367,14 @@ class Router:
         return (200, {"X-Router-Tier": f"{tier}; reason={reason}"}, self._sse(tier, reason, inp, label, t0, first, rest, stats, release))
 
     def _open_stream(
-        self, d: Decision, inp: RouteInput, messages: list[dict[str, Any]]
+        self, d: Decision, inp: RouteInput, messages: list[dict[str, Any]], tools: list | None = None
     ) -> tuple[int, str | None, str, tuple[Any, Iterator[str], StreamStats, Callable[[], None]]]:
         """Open a stream for the chosen tier; returns (status, tier, reason, result_tuple)."""
         if d.tier == "cpu":
             stats = StreamStats()
             try:
-                it = self.ollama_stream("cpu", messages, CPU_FIRST_TOKEN_S, stats)
+                kw = {"tools": tools} if tools else {}
+                it = self.ollama_stream("cpu", messages, CPU_FIRST_TOKEN_S, stats, **kw)
                 first = next(it, None)
             except BackendError:
                 return self._fail("cpu-failed")
@@ -344,7 +390,8 @@ class Router:
             try:
                 timeout = self.cfg.chat_first_token_s if inp.source == "chat" else None
                 stats = StreamStats()
-                it = self.ollama_stream("gpu", messages, timeout, stats)
+                kw = {"tools": tools} if tools else {}
+                it = self.ollama_stream("gpu", messages, timeout, stats, **kw)
                 first = next(it, None)
             except BaseException as e:
                 with self._lock:
@@ -354,7 +401,7 @@ class Router:
                 d2 = after_gpu_failure(inp, self.cfg)
                 if d2.tier is None:
                     return self._fail(d2.reason)
-                return self._open_stream(d2, inp, messages)
+                return self._open_stream(d2, inp, messages, tools)
 
             done = [False]
 
@@ -371,7 +418,7 @@ class Router:
                 c = self.paid_call(messages, inp.est_tokens, inp.source)
             except ProviderError as e:
                 if inp.source == "chat" and inp.est_tokens + self.cfg.reply_reserve <= self.cfg.cpu_ctx:
-                    return self._open_stream(Decision("cpu", "paid-failed-cpu"), inp, messages)
+                    return self._open_stream(Decision("cpu", "paid-failed-cpu"), inp, messages, tools)
                 return self._fail(f"paid-failed-{e.kind}")
 
             stats = StreamStats(
@@ -425,7 +472,11 @@ class Router:
                     yield event({"content": piece})
             except BackendError as e:
                 error = e.kind
-            finish = "error" if error else (stats.finish_reason or "stop")
+            if not error and stats.tool_calls:
+                yield event({"tool_calls": list(stats.tool_calls)})
+                finish = "tool_calls"
+            else:
+                finish = "error" if error else (stats.finish_reason or "stop")
             p, c = stats.prompt_tokens or 0, stats.completion_tokens or 0
             yield event({}, finish, {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c})
             yield b"data: [DONE]\n\n"
@@ -552,10 +603,11 @@ def build_router(env=os.environ, home=Path.home()) -> Router:  # noqa: B008
     root = Path(__file__).resolve().parent.parent
     ledger = Ledger(ledger_path(env, home))
 
-    def ollama(tier: str, messages: list[dict[str, Any]], t: float | None) -> OllamaReply:
+    def ollama(tier: str, messages: list[dict[str, Any]], t: float | None, **kw) -> OllamaReply:
+        tools = kw.get("tools")
         if tier == "cpu":
-            return call_ollama(CPU_URL, CPU_MODEL, messages, t, httpx_stream_json, keep_alive=-1)
-        return call_ollama(GPU_URL, GPU_MODEL, messages, t, httpx_stream_json, keep_alive="60m")
+            return call_ollama(CPU_URL, CPU_MODEL, messages, t, httpx_stream_json, keep_alive=-1, tools=tools)
+        return call_ollama(GPU_URL, GPU_MODEL, messages, t, httpx_stream_json, keep_alive="60m", tools=tools)
 
     def paid_ok(est: int) -> bool:
         return paid_ready(paid_config(_settings(root, env, home)), env, ledger, est)
@@ -572,10 +624,11 @@ def build_router(env=os.environ, home=Path.home()) -> Router:  # noqa: B008
     def _classify(text: str) -> str:
         return classify(text, httpx_post_json)
 
-    def ollama_stream(tier: str, messages: list[dict[str, Any]], t: float | None, stats: StreamStats) -> Iterator[str]:
+    def ollama_stream(tier: str, messages: list[dict[str, Any]], t: float | None, stats: StreamStats, **kw) -> Iterator[str]:
+        tools = kw.get("tools")
         if tier == "cpu":
-            return stream_ollama(CPU_URL, CPU_MODEL, messages, t, httpx_stream_json, stats, keep_alive=-1)
-        return stream_ollama(GPU_URL, GPU_MODEL, messages, t, httpx_stream_json, stats, keep_alive="60m")
+            return stream_ollama(CPU_URL, CPU_MODEL, messages, t, httpx_stream_json, stats, keep_alive=-1, tools=tools)
+        return stream_ollama(GPU_URL, GPU_MODEL, messages, t, httpx_stream_json, stats, keep_alive="60m", tools=tools)
 
     return Router(RouterConfig(), _classify, ollama, paid_ok, paid_call, log, ollama_stream=ollama_stream)
 

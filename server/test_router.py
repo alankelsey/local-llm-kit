@@ -413,3 +413,71 @@ def test_http_unexpected_error_is_500():
 def test_http_health(server):
     status, _, data = _request(server, "GET", "/health")
     assert status == 200 and json.loads(data) == {"ok": True, "gpu_in_flight": 0}
+
+
+# --- tool calls (R6b) ---------------------------------------------------------
+
+TOOLS = [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}}}]
+CALL = {"index": 0, "id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"location\": \"Boise\"}"}}
+TOOL_HISTORY = [
+    {"role": "user", "content": "weather in Boise?"},
+    {"role": "assistant", "tool_calls": [{"id": "call_1", "type": "function",
+                                          "function": {"name": "get_weather", "arguments": "{}"}}]},
+    {"role": "tool", "tool_call_id": "call_1", "content": "Sunny"},
+]
+
+
+class ToolFakes(Fakes):
+    """Fakes whose ollama accepts and records the tools keyword."""
+
+    def __init__(self, label="easy", calls_back=()):
+        super().__init__(label=label)
+        self.seen_tools = []
+        self.calls_back = tuple(calls_back)
+
+    def ollama(self, tier, msgs, t, **kw):
+        self.seen_tools.append(kw.get("tools"))
+        self.calls.append((tier, t))
+        return OllamaReply("" if self.calls_back else "text", 5, 2, "stop", 0.1, 0.2, tool_calls=self.calls_back)
+
+
+def test_tool_history_is_valid():
+    f = ToolFakes()
+    status, headers, body = f.router().handle({"messages": TOOL_HISTORY, "tools": TOOLS})
+    assert status == 200
+    assert ("classify", "weather in Boise?") in f.calls
+
+
+@pytest.mark.parametrize("payload", [
+    {"messages": [{"role": "assistant"}]},
+    {"messages": [{"role": "assistant", "tool_calls": []}]},
+    {"messages": [{"role": "assistant", "tool_calls": "x"}]},
+    {"messages": [{"role": "tool", "tool_call_id": "a"}]},
+    {"messages": [{"role": "user", "content": None}]},
+    {"messages": [{"role": "user", "content": "x"}], "tools": "get_weather"},
+])
+def test_invalid_tool_shapes_are_400(payload):
+    assert ToolFakes().router().handle(payload)[0] == 400
+
+
+def test_tools_are_passed_to_the_backend_only_when_present():
+    f = ToolFakes()
+    f.router().handle({"messages": [{"role": "user", "content": "hi"}], "tools": TOOLS})
+    f.router().handle({"messages": [{"role": "user", "content": "hi"}]})
+    f.router().handle({"messages": [{"role": "user", "content": "hi"}], "tools": []})
+    assert f.seen_tools == [TOOLS, None, None]
+
+
+def test_tools_count_toward_the_estimate():
+    f = ToolFakes()
+    big = [{"type": "function", "function": {"name": "f", "description": "x" * 4000}}]
+    f.router().handle({"messages": [{"role": "user", "content": "hi"}], "tools": big})
+    assert f.logs[-1]["est_tokens"] >= 1000
+
+
+def test_tool_call_reply_json_shape():
+    f = ToolFakes(calls_back=[CALL])
+    status, _, body = f.router().handle({"messages": [{"role": "user", "content": "weather?"}], "tools": TOOLS})
+    choice = body["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    assert choice["message"] == {"role": "assistant", "content": None, "tool_calls": [CALL]}

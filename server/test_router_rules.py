@@ -249,3 +249,9 @@ def test_router_config_ignores_bad_values_and_unknown_keys():
     s = {"router": {"chat_gpu": "no", "cpu_easy_max_tokens": True, "cpu_ctx": -1, "gpu_ctx": 1.5,
                     "chat_first_token_s": "8", "bogus": 1}}
     assert router_config(s) == RouterConfig()
+
+
+def test_cjk_guard_setting():
+    assert CFG.cjk_guard is True
+    assert router_config({"router": {"cjk_guard": False}}) == RouterConfig(cjk_guard=False)
+    assert router_config({"router": {"cjk_guard": "off"}}) == RouterConfig()

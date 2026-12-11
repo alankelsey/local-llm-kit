@@ -515,3 +515,61 @@ def test_paid_tool_call_json_reply():
     choice = body["choices"][0]
     assert choice["finish_reason"] == "tool_calls"
     assert choice["message"] == {"role": "assistant", "content": None, "tool_calls": [CALL]}
+
+
+# --- language guard: cpu chat replies in Chinese/Japanese/Korean are discarded -------------
+
+from router import has_cjk  # noqa: E402
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("You're welcome", False), ("", False), ("Café, naïve, 35°F", False),
+    ("不客气", True), ("OK 好的", True), ("ありがとう", True), ("감사합니다", True),
+])
+def test_has_cjk(text, expected):
+    assert has_cjk(text) is expected
+
+
+class SeqFakes(Fakes):
+    """cpu replies come from a list, one per call."""
+
+    def __init__(self, cpu_texts, paid=False, label="easy"):
+        super().__init__(label=label, paid=paid)
+        self.cpu_texts = list(cpu_texts)
+        self.cpu = lambda m, t: reply(self.cpu_texts.pop(0))
+
+
+def test_guard_off_by_setting_keeps_cjk():
+    f = SeqFakes(["不客气"])
+    _, headers, body = f.router(RouterConfig(cjk_guard=False)).handle(req("thanks"))
+    assert body["choices"][0]["message"]["content"] == "不客气"
+
+
+def test_guard_retries_cpu_once_without_paid():
+    f = SeqFakes(["不客气", "You're welcome"])
+    status, headers, body = f.router().handle(req("thanks"))
+    assert status == 200 and headers["X-Router-Tier"] == "cpu; reason=cpu-retry-language"
+    assert body["choices"][0]["message"]["content"] == "You're welcome"
+    assert tiers(f) == ["cpu", "cpu"]
+
+
+def test_guard_fails_after_second_cjk_reply():
+    f = SeqFakes(["不客气", "好的"])
+    status, headers, body = f.router().handle(req("thanks"))
+    assert status == 502 and headers["X-Router-Tier"] == "none; reason=wrong-language"
+    assert tiers(f) == ["cpu", "cpu"]
+
+
+def test_guard_prefers_paid():
+    f = SeqFakes(["不客气"], paid=True)
+    _, headers, body = f.router(RouterConfig(chat_gpu=False, cpu_easy_max_tokens=4000)).handle(req("thanks"))
+    assert headers["X-Router-Tier"] == "openrouter; reason=cpu-wrong-language"
+    assert body["choices"][0]["message"]["content"] == "from paid"
+    assert tiers(f) == ["cpu", "openrouter"]
+
+
+def test_guard_ignores_coder_and_english():
+    f = SeqFakes(["Fine, thanks"])
+    _, headers, _ = f.router().handle(req("thanks"))
+    assert headers["X-Router-Tier"] == "cpu; reason=easy"
+    assert tiers(f) == ["cpu"]

@@ -21,6 +21,7 @@ class RouterConfig:
     chat_first_token_s: float = 8.0  # gpu chat: no first token by then -> give up on gpu
     cpu_easy_max_tokens: int = 512   # easy turns longer than this go to the gpu when it is idle
     chat_gpu: bool = True            # False: chat never uses the gpu (paid, then cpu)
+    cjk_guard: bool = True           # cpu chat replies in CJK script are discarded
 
 
 @dataclass(frozen=True)
@@ -138,5 +139,10 @@ def router_config(settings: Mapping[str, Any]) -> RouterConfig:
     v = r.get("chat_gpu")
     if isinstance(v, bool):
         kwargs["chat_gpu"] = v
+
+    # cjk_guard: discard cpu chat replies in CJK script (PR19)
+    v = r.get("cjk_guard")
+    if isinstance(v, bool):
+        kwargs["cjk_guard"] = v
 
     return RouterConfig(**kwargs)

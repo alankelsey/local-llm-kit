@@ -354,3 +354,89 @@ def test_stream_paid_tool_call():
     tool_evs = [e for e in evs if isinstance(e, dict) and "tool_calls" in e["choices"][0]["delta"]]
     assert tool_evs[0]["choices"][0]["delta"]["tool_calls"] == [CALL]
     assert evs[-2]["choices"][0]["finish_reason"] == "tool_calls"
+
+
+# --- language guard (streaming) ----------------------------------------------------------
+
+class GuardFakes(Fakes):
+    """cpu streams come from a list of piece-lists, one per call."""
+
+    def __init__(self, cpu_streams, paid=False, label="easy", cfg=None):
+        super().__init__(label=label, paid=paid)
+        self.cpu_streams = list(cpu_streams)
+        self.cfg = cfg or RouterConfig()
+        self.closed = []
+
+        def cpu(tier, m, t, stats):
+            pieces = self.cpu_streams.pop(0)
+
+            def g():
+                try:
+                    yield from pieces
+                    stats.prompt_tokens, stats.completion_tokens, stats.finish_reason = 5, 2, "stop"
+                finally:
+                    self.closed.append(pieces)
+            return g()
+
+        self.streams["cpu"] = cpu
+
+    def router(self):
+        return Router(self.cfg, self.classify, self.ollama, self.paid_ok, self.paid_call,
+                      log=self.logs.append, ollama_stream=self.ollama_stream)
+
+
+def test_stream_guard_reads_at_least_12_chars_before_checking():
+    f = GuardFakes([["You", "'re", " we", "lco", "me ", "不客气"]])
+    _, headers, body = f.router().handle_stream(req("thanks"))
+    assert headers["X-Router-Tier"] == "cpu; reason=easy"
+    evs = events(body)
+    assert content(evs) == "You're welcome 不客气"     # only the first 12+ characters are judged; not cut off
+
+
+def test_stream_guard_retries_cpu():
+    f = GuardFakes([["不", "客气"], ["You're welcome."]])
+    status, headers, body = f.router().handle_stream(req("thanks"))
+    assert status == 200 and headers["X-Router-Tier"] == "cpu; reason=cpu-retry-language"
+    assert content(events(body)) == "You're welcome."
+    assert f.closed[0] == ["不", "客气"]
+
+
+def test_stream_guard_fails_after_two_cjk_starts():
+    f = GuardFakes([["不客气"], ["好的"]])
+    status, headers, body = f.router().handle_stream(req("thanks"))
+    assert status == 502 and body["error"]["message"] == "wrong-language"
+
+
+def test_stream_guard_prefers_paid():
+    f = GuardFakes([["不客气"]], paid=True, cfg=RouterConfig(chat_gpu=False, cpu_easy_max_tokens=4000))
+    _, headers, body = f.router().handle_stream(req("thanks"))
+    assert headers["X-Router-Tier"] == "openrouter; reason=cpu-wrong-language"
+    assert content(events(body)) == "paid answer"
+
+
+def test_stream_guard_short_whole_answer():
+    f = GuardFakes([["Hi."]])
+    _, headers, body = f.router().handle_stream(req("hello"))
+    assert headers["X-Router-Tier"] == "cpu; reason=easy"
+    assert content(events(body)) == "Hi."
+
+
+def test_stream_guard_off():
+    f = GuardFakes([["不客气"]], cfg=RouterConfig(cjk_guard=False))
+    _, headers, body = f.router().handle_stream(req("thanks"))
+    assert content(events(body)) == "不客气"
+
+
+def test_stream_guard_error_after_first_piece_ends_with_error_finish():
+    def cpu(tier, m, t, stats):
+        def g():
+            yield "Hello"
+            raise BackendError("stalled")
+        return g()
+
+    f = GuardFakes([])
+    f.streams["cpu"] = cpu
+    _, headers, body = f.router().handle_stream(req("hi"))
+    evs = events(body)
+    assert headers["X-Router-Tier"] == "cpu; reason=easy"
+    assert content(evs) == "Hello" and evs[-2]["choices"][0]["finish_reason"] == "error"

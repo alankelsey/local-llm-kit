@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from ledger import Ledger  # noqa: E402
 from openrouter import ProviderError, httpx_post  # noqa: E402
-from paid import call_paid, ledger_path, paid_config, paid_ready  # noqa: E402
+from paid import call_paid, ledger_path, paid_config, paid_ready, search_settings  # noqa: E402
 from project import _settings  # noqa: E402
 from router_backends import (  # noqa: E402
     CPU_MODEL, CPU_URL, GPU_MODEL, GPU_URL, BackendError, OllamaReply,
@@ -85,6 +85,9 @@ def _validate(payload: Any, allow_stream: bool = False) -> str | None:
     tools = payload.get("tools")
     if tools is not None and not isinstance(tools, list):
         return '"tools" must be a list'
+    ws = payload.get("web_search")
+    if ws is not None and not isinstance(ws, bool):
+        return '"web_search" must be a boolean'
     source = payload.get("source")
     if source is not None and source not in ("chat", "coder"):
         return '"source" must be "chat" or "coder"'
@@ -240,6 +243,8 @@ class Router:
         )
 
         d = choose_tier(inp, self.cfg)
+        if payload.get("web_search") is True and inp.source == "chat":
+            d = Decision("openrouter", "search") if inp.paid_ok else Decision(None, "search-unavailable")
         return (inp, messages, d)
 
     def handle(self, payload: Any) -> tuple[int, dict[str, str], dict[str, Any]]:
@@ -336,9 +341,13 @@ class Router:
         if d.tier == "openrouter":
             try:
                 kw = {"tools": tools} if tools else {}
+                if d.reason == "search":
+                    kw["web_search"] = True
                 c = self.paid_call(messages, inp.est_tokens, inp.source, **kw)
                 return (200, "openrouter", d.reason, _paid_body(c))
             except ProviderError as e:
+                if d.reason == "search":
+                    return self._fail(f"search-failed-{e.kind}")
                 if inp.source == "chat" and inp.est_tokens + self.cfg.reply_reserve <= self.cfg.cpu_ctx:
                     return self._run(Decision("cpu", "paid-failed-cpu"), inp, messages, tools)
                 return self._fail(f"paid-failed-{e.kind}")
@@ -491,8 +500,12 @@ class Router:
         if d.tier == "openrouter":
             try:
                 kw = {"tools": tools} if tools else {}
+                if d.reason == "search":
+                    kw["web_search"] = True
                 c = self.paid_call(messages, inp.est_tokens, inp.source, **kw)
             except ProviderError as e:
+                if d.reason == "search":
+                    return self._fail(f"search-failed-{e.kind}")
                 if inp.source == "chat" and inp.est_tokens + self.cfg.reply_reserve <= self.cfg.cpu_ctx:
                     return self._open_stream(Decision("cpu", "paid-failed-cpu"), inp, messages, tools)
                 return self._fail(f"paid-failed-{e.kind}")
@@ -693,7 +706,12 @@ def build_router(env=os.environ, home=Path.home()) -> Router:  # noqa: B008
         cfg = paid_config(_settings(root, env, home))
         if cfg is None:
             raise ProviderError("no-config", "openrouter is not configured")
-        return call_paid(messages, cfg, ledger, env, httpx_post, est, caller, tools=kw.get("tools"))
+        ws = None
+        if kw.get("web_search"):
+            ws = search_settings(_settings(root, env, home))
+            if ws is None:
+                raise ProviderError("no-search", "web search is off in settings")
+        return call_paid(messages, cfg, ledger, env, httpx_post, est, caller, tools=kw.get("tools"), web_search=ws)
 
     def log(rec: dict[str, Any]) -> None:
         print(json.dumps(rec), file=sys.stderr, flush=True)

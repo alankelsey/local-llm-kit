@@ -184,3 +184,38 @@ def test_call_paid_passes_tools(tmp_path):
     post2 = FakePost()
     call_paid(MSGS, CFG, led(tmp_path / "b"), KEY_ENV, post2, est_tokens=10, caller="chat")
     assert "tools" not in post2.calls[0][2]
+
+
+# --- web search ---------------------------------------------------------------
+
+from paid import DEFAULT_WEB_SEARCH, SEARCH_PROMPT_TOKENS, search_settings  # noqa: E402
+
+
+def test_search_settings_defaults_and_overrides():
+    assert DEFAULT_WEB_SEARCH == {"engine": "parallel", "mode": "fast", "max_results": 3, "fee_usd": 0.002}
+    assert search_settings({}) == DEFAULT_WEB_SEARCH
+    assert search_settings({"openrouter": {"web_search": False}}) is None
+    s = search_settings({"openrouter": {"web_search": {"engine": "exa", "mode": "instant", "max_results": 5, "fee_usd": 0.008}}})
+    assert s == {"engine": "exa", "mode": "instant", "max_results": 5, "fee_usd": 0.008}
+    # bad values fall back to the defaults field by field
+    s = search_settings({"openrouter": {"web_search": {"engine": "", "max_results": 99, "fee_usd": -1, "mode": 3}}})
+    assert s == DEFAULT_WEB_SEARCH
+
+
+def test_call_paid_with_search_sends_plugin_and_reserves_the_fee(tmp_path):
+    ledger, post = led(tmp_path), FakePost(text=ok_text(cost=0.0014))
+    reserved = []
+    real_reserve = ledger.reserve
+    ledger.reserve = lambda amount, caller: reserved.append(amount) or real_reserve(amount, caller)
+    ws = dict(DEFAULT_WEB_SEARCH)
+    call_paid(MSGS, CFG, ledger, KEY_ENV, post, est_tokens=100, caller="chat", web_search=ws)
+    body = post.calls[0][2]
+    assert body["plugins"] == [{"id": "web", "engine": "parallel", "mode": "fast", "max_results": 3}]   # no fee_usd sent
+    assert reserved[0] == pytest.approx(reserve_amount(CFG, 100 + SEARCH_PROMPT_TOKENS) + 0.002)
+    assert ledger.spent_today() == pytest.approx(0.0014)        # settled on usage.cost, which includes the search
+
+
+def test_call_paid_without_search_sends_no_plugin(tmp_path):
+    post = FakePost()
+    call_paid(MSGS, CFG, led(tmp_path), KEY_ENV, post, est_tokens=100, caller="chat")
+    assert "plugins" not in post.calls[0][2]

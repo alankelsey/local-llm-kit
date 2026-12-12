@@ -44,7 +44,15 @@ Both fit easily under the $5/day cap shared with coding.
 
 ## Steps (one PR each, contract tests first, ship-pr workflow, at most 3 files per call)
 
-### S0: verify the API with one approved live call (no code)
+### S0: verify the API with one approved live call (no code) — DONE 2026-12-11 (owner-approved, ~$0.03)
+- **Request form:** all three forms work on Chat Completions with Ministral 8B. Only the `plugins: [{"id": "web"}]`
+  form gave current answers (it tells the model the search date); the `openrouter:web_search` server tool answered
+  "most recent Super Bowl" with 2024 pages. **Use the plugin form.**
+- **Cost:** `usage.cost` includes the search fee, so settle on it.
+- **Streaming:** irrelevant, because the router's paid path sends one chunk.
+- **Engine:** Parallel `mode: fast` + 3 results costs ~$0.0014 per question in 1.3–1.5 s, with correct Super Bowl
+  and Costco-hours answers. Exa `instant` costs $0.0071 and got the Costco day wrong. **Default: parallel/fast/3.**
+- **Output format:** answers come back with markdown and `[site](url)` links, so the voice side must strip them.
 - **Cost:** about 3 calls, under $0.03 total, recorded in the ledger as caller `test`. Needs the owner's OK for the spend.
 - **Find out:**
   - the working request shape on Chat Completions (server tool vs plugin) with `mistralai/ministral-8b-2512`;

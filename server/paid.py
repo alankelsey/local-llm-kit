@@ -10,11 +10,14 @@ from typing import Any
 from ledger import Ledger, estimate_cost_usd
 from openrouter import Completion, Post, ProviderError, api_key, chat
 
-MIN_RESERVE_USD = 0.0001
+MIN_RESERVE_USD = 0.0001  # floor so free models still reserve a non-zero amount
 PROMPT_PAD = 1.5
 NO_CHARGE: frozenset[str] = frozenset(
     {"no-key", "auth", "credits", "forbidden", "bad-request", "rate-limit"}
 )
+
+DEFAULT_WEB_SEARCH: dict[str, Any] = {"engine": "parallel", "mode": "fast", "max_results": 3, "fee_usd": 0.002}
+SEARCH_PROMPT_TOKENS = 3000   # search results added to the prompt, for the reservation
 
 
 @dataclass(frozen=True)
@@ -77,6 +80,34 @@ def ledger_path(env: Mapping[str, str], home: Path) -> Path:
     return home / ".local" / "share" / "local-llm" / "ledger.sqlite"
 
 
+def search_settings(settings: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Return the web-search plugin settings, or None if explicitly disabled."""
+    o = settings.get("openrouter")
+    if isinstance(o, dict) and o.get("web_search") is False:
+        return None
+    result = dict(DEFAULT_WEB_SEARCH)
+    if isinstance(o, dict):
+        ws = o.get("web_search")
+        if isinstance(ws, dict):
+            engine = ws.get("engine")
+            if isinstance(engine, str) and engine:
+                result["engine"] = engine
+            mode = ws.get("mode")
+            if isinstance(mode, str) and mode:
+                result["mode"] = mode
+            max_results = ws.get("max_results")
+            if (
+                isinstance(max_results, int)
+                and not isinstance(max_results, bool)
+                and 1 <= max_results <= 10
+            ):
+                result["max_results"] = max_results
+            fee_usd = _num(ws.get("fee_usd"))
+            if fee_usd is not None:
+                result["fee_usd"] = fee_usd
+    return result
+
+
 def reserve_amount(cfg: PaidConfig, est_tokens: int) -> float:
     """Compute the USD amount to reserve for a call with *est_tokens* estimated prompt tokens."""
     padded = int(est_tokens * PROMPT_PAD)
@@ -107,9 +138,16 @@ def call_paid(
     est_tokens: int,
     caller: str,
     tools: list[dict[str, Any]] | None = None,
+    web_search: dict[str, Any] | None = None,
 ) -> Completion:
     """Execute a paid OpenRouter call with ledger reservation and settlement."""
-    amount = reserve_amount(cfg, est_tokens)
+    plugin: dict[str, Any] | None = None
+    if web_search:
+        fee = float(web_search.get("fee_usd", 0.0))
+        plugin = {k: v for k, v in web_search.items() if k != "fee_usd"}
+        amount = reserve_amount(cfg, est_tokens + SEARCH_PROMPT_TOKENS) + fee
+    else:
+        amount = reserve_amount(cfg, est_tokens)
     rid = ledger.reserve(amount, caller)
     if rid is None:
         raise ProviderError("budget", "daily cap reached")
@@ -123,6 +161,7 @@ def call_paid(
             timeout_s=cfg.timeout_s,
             max_price={"prompt": cfg.prompt_per_m, "completion": cfg.completion_per_m},
             tools=tools,
+            web_search=plugin,
         )
     except ProviderError as e:
         ledger.settle(rid, 0.0 if e.kind in NO_CHARGE else None)

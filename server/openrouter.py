@@ -71,6 +71,7 @@ def build_body(
     max_tokens: int,
     max_price: dict[str, float] | None = None,
     tools: list[dict[str, Any]] | None = None,
+    web_search: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {
         "model": model,
@@ -82,6 +83,8 @@ def build_body(
         body["provider"] = {"max_price": max_price}
     if tools:
         body["tools"] = tools
+    if web_search:
+        body["plugins"] = [{"id": "web", **web_search}]
     return body
 
 
@@ -202,6 +205,7 @@ def chat(
     timeout_s: float = 60.0,
     max_price: dict[str, float] | None = None,
     tools: list[dict[str, Any]] | None = None,
+    web_search: dict[str, Any] | None = None,
 ) -> Completion:
     key = api_key(env)
     if key is None:
@@ -211,7 +215,7 @@ def chat(
         status, text = post(
             OPENROUTER_URL,
             build_headers(key),
-            build_body(model, messages, max_tokens, max_price, tools=tools),
+            build_body(model, messages, max_tokens, max_price, tools=tools, web_search=web_search),
             timeout_s,
         )
     except TimeoutError:

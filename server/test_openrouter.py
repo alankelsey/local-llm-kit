@@ -232,3 +232,19 @@ def test_chat_sends_tools():
     post = FakePost()
     chat(MSGS, "m", env={"OPENROUTER_API_KEY": KEY}, post=post, tools=TOOLS)
     assert post.calls[0][2]["tools"] == TOOLS
+
+
+# --- web search (plugin form; S0 verified live 2026-12-11) -------------------
+
+def test_body_with_web_search_plugin():
+    ws = {"engine": "parallel", "mode": "fast", "max_results": 3}
+    b = build_body("m", MSGS, 10, None, web_search=ws)
+    assert b["plugins"] == [{"id": "web", "engine": "parallel", "mode": "fast", "max_results": 3}]
+    assert "plugins" not in build_body("m", MSGS, 10, None)
+    assert "plugins" not in build_body("m", MSGS, 10, None, web_search={})
+
+
+def test_chat_passes_web_search():
+    post = FakePost()
+    chat(MSGS, "m", env={"OPENROUTER_API_KEY": KEY}, post=post, web_search={"engine": "parallel"})
+    assert post.calls[0][2]["plugins"] == [{"id": "web", "engine": "parallel"}]

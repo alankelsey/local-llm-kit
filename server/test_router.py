@@ -573,3 +573,65 @@ def test_guard_ignores_coder_and_english():
     _, headers, _ = f.router().handle(req("thanks"))
     assert headers["X-Router-Tier"] == "cpu; reason=easy"
     assert tiers(f) == ["cpu"]
+
+
+# --- web search turns (S2) ------------------------------------------------------------
+
+class SearchFakes(Fakes):
+    def __init__(self, paid=True, paid_error=None):
+        super().__init__(label="easy", paid=paid)
+        self.seen_kw, self.paid_error = [], paid_error
+
+    def paid_call(self, msgs, est, caller, **kw):
+        self.seen_kw.append(kw)
+        self.calls.append(("openrouter", caller))
+        if self.paid_error:
+            raise self.paid_error
+        return Completion("g", "The Seahawks won.", "stop", Usage(2500, 20, 0.0014))
+
+
+def search_req(text="who won the super bowl", **extra):
+    return {"messages": [{"role": "user", "content": text}], "web_search": True, **extra}
+
+
+def test_search_turn_goes_to_paid_with_search_on():
+    f = SearchFakes()
+    status, headers, body = f.router().handle(search_req())
+    assert status == 200 and headers["X-Router-Tier"] == "openrouter; reason=search"
+    assert f.seen_kw == [{"web_search": True}]
+    assert body["choices"][0]["message"]["content"] == "The Seahawks won."
+    assert not any(c[0] in ("cpu", "gpu") for c in f.calls)
+
+
+def test_search_without_paid_is_503():
+    f = SearchFakes(paid=False)
+    status, headers, body = f.router().handle(search_req())
+    assert status == 503 and headers["X-Router-Tier"] == "none; reason=search-unavailable"
+    assert not any(c[0] in ("cpu", "gpu", "openrouter") for c in f.calls)
+
+
+def test_search_paid_failure_never_falls_back_to_cpu():
+    f = SearchFakes(paid_error=ProviderError("upstream", "down", 502))
+    status, headers, _ = f.router().handle(search_req())
+    assert status == 502 and headers["X-Router-Tier"] == "none; reason=search-failed-upstream"
+    assert not any(c[0] == "cpu" for c in f.calls)
+
+
+def test_search_flag_must_be_bool():
+    assert SearchFakes().router().handle(search_req(web_search="yes"))[0] == 400
+
+
+def test_non_search_paid_turns_send_no_search_flag():
+    f = SearchFakes()
+    f.router(RouterConfig(chat_gpu=False, cpu_easy_max_tokens=1)).handle({"messages": [{"role": "user", "content": "explain tides"}]})
+    assert f.seen_kw == [{}]
+
+
+def test_search_turn_streams():
+    f = SearchFakes()
+    f.ollama_stream = None
+    r = Router(CFG, f.classify, f.ollama, f.paid_ok, f.paid_call, log=f.logs.append)
+    status, headers, body = r.handle_stream(search_req(stream=True))
+    assert status == 200 and headers["X-Router-Tier"] == "openrouter; reason=search"
+    text = b"".join(body).decode()
+    assert "The Seahawks won." in text and text.rstrip().endswith("data: [DONE]")

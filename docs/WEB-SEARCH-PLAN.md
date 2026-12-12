@@ -1,6 +1,6 @@
 # Plan: web search for the voice assistant through OpenRouter
 
-Status: **plan only, 2026-12-11.** The owner chose OpenRouter's web search; nothing is built or deployed yet.
+Status: **built and live, 2026-12-11** (kit #26 S1, #27 S2; esp32-voice-assistant S3 + S4). The owner chose OpenRouter's web search.
 **Don't touch the live voice setup** (the `xiaozhi-voice` / `llm-router` services, `settings.json`, the board) until the
 owner says so: every step below ships disabled and is switched on in one final, reversible step.
 

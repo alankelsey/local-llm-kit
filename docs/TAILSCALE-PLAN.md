@@ -168,7 +168,7 @@ provider's access and costs independently. Set low provider spending limits wher
 available; keep credentials in the user's protected host credential/config store,
 outside git and prompt logs. Never copy keys into this document.
 
-The current `.mcp.json` starts a stdio server with Claude plugin substitutions.
+The plugin manifest (`.claude-plugin/plugin.json`, `mcpServers`) starts a stdio server with Claude plugin substitutions.
 That is not a network MCP endpoint or a ready-made Codex configuration. If local
 tools are needed inside Codex, register an equivalent stdio MCP command using
 absolute paths and an explicit `REPO_ROOT`, then verify the installed Codex

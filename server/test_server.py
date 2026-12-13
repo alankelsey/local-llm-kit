@@ -14,6 +14,7 @@ import server  # noqa: E402
 def _no_real_paid_coder(monkeypatch):
     """Never reach the user's real coder_paid settings, key or ledger: tests that want paid set their own fake."""
     monkeypatch.setattr(server, "_paid_coder", lambda: (None, object()))
+    monkeypatch.setattr(server, "_paid_reviewer", lambda: (None, object()))
 
 
 # --- _settings ---------------------------------------------------------------
@@ -744,3 +745,101 @@ def test_status_shows_paid_fallback(monkeypatch):
     assert "paid fallback: openrouter:x/coder | today $0.25 spent, $4.75 left of $5.00" in out
     monkeypatch.setattr(server, "_paid_coder", lambda: (None, L()))
     assert "paid fallback: off" in server.local_status()
+
+
+# --- W07b: paid review route ---------------------------------------------------------
+
+from openrouter import ProviderError  # noqa: E402
+from paid import PaidConfig  # noqa: E402
+
+REVIEWER = PaidConfig(model="x/reviewer", prompt_per_m=1.0, completion_per_m=2.0, max_tokens=8192, timeout_s=300.0)
+LOCAL_REPLY = {"model": "m", "message": {"content": '{"findings": []}'}}
+
+
+def _review_route(monkeypatch, cfg=REVIEWER, eligible=(True, ""), paid=None):
+    """Fake the reviewer config, eligibility, paid call and local chat; return the call record."""
+    calls = {"local": [], "paid": []}
+    monkeypatch.setattr(server, "_paid_reviewer", lambda: (cfg, "LEDGER"))
+    monkeypatch.setattr(server, "_paid_env", lambda: {"OPENROUTER_API_KEY": "k"})
+    monkeypatch.setattr(server, "paid_eligible", lambda c, env, ledger, est: eligible)
+
+    def fake_paid(system, user, schema, c, ledger, env, post):
+        calls["paid"].append((system, user, schema, c, ledger))
+        if isinstance(paid, Exception):
+            raise paid
+        return paid or {"model": "openrouter:x/reviewer", "message": {"content": '{"findings": []}'}, "_cost_usd": 0.0042}
+
+    def fake_local(system, user, **k):
+        calls["local"].append((system, user, k))
+        return LOCAL_REPLY
+
+    monkeypatch.setattr(server, "paid_review_chat", fake_paid)
+    monkeypatch.setattr(server, "_chat", fake_local)
+    return calls
+
+
+def test_review_chat_local_when_not_configured(monkeypatch):
+    calls = _review_route(monkeypatch, cfg=None, eligible=(False, "not configured"))
+    data, note = server._review_chat("S", "U", {"type": "object"}, 0.2)
+    assert data is LOCAL_REPLY
+    assert calls["paid"] == []
+    assert calls["local"][0][:2] == ("S", "U")
+    assert calls["local"][0][2]["fmt"] == {"type": "object"}
+    assert calls["local"][0][2]["temperature"] == 0.2
+    assert note == "local (paid review: not configured)"
+
+
+def test_review_chat_uses_paid_when_eligible(monkeypatch):
+    calls = _review_route(monkeypatch)
+    data, note = server._review_chat("S", "U", {"type": "object"}, 0.2)
+    assert data["model"] == "openrouter:x/reviewer"
+    assert calls["local"] == []
+    assert calls["paid"] == [("S", "U", {"type": "object"}, REVIEWER, "LEDGER")]
+    assert note == "openrouter:x/reviewer ($0.0042)"
+
+
+def test_review_chat_local_when_over_budget(monkeypatch):
+    calls = _review_route(monkeypatch, eligible=(False, "budget: $0.00 left today, needs $0.02"))
+    data, note = server._review_chat("S", "U", {}, 0.1)
+    assert data is LOCAL_REPLY and calls["paid"] == []
+    assert note == "local (paid review: budget: $0.00 left today, needs $0.02)"
+
+
+def test_review_chat_falls_back_to_local_on_provider_error(monkeypatch):
+    calls = _review_route(monkeypatch, paid=ProviderError("credits", "out of credits", 402))
+    data, note = server._review_chat("S", "U", {}, 0.1)
+    assert data is LOCAL_REPLY
+    assert len(calls["paid"]) == 1 and len(calls["local"]) == 1
+    assert note.startswith("local (paid review failed: ")
+
+
+def test_local_review_reports_the_reviewer_and_verifies_through_the_same_route(tmp_path, monkeypatch):
+    import subprocess
+
+    _repo(tmp_path, monkeypatch, {"a.py": "x = 1\n"})
+    for cmd in (["git", "init", "-q", "-b", "main"], ["git", "add", "."],
+                ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "i"]):
+        subprocess.run(cmd, cwd=tmp_path, check=True)
+    (tmp_path / "a.py").write_text("x = 2\n")
+    finding = {"file": "a.py", "line": 1, "evidence": "x = 2", "summary": "s", "failure_scenario": "f"}
+    replies = iter([
+        {"model": "openrouter:x/reviewer", "message": {"content": json.dumps({"findings": [finding]})}, "_cost_usd": 0.01},
+        {"model": "openrouter:x/reviewer", "message": {"content": '{"valid": true, "reason": "r"}'}, "_cost_usd": 0.001},
+    ])
+    calls = _review_route(monkeypatch, paid=None)
+    monkeypatch.setattr(server, "paid_review_chat", lambda *a: (calls["paid"].append(a), next(replies))[1])
+    monkeypatch.setattr(server, "_log", lambda *a, **k: "log.md")
+    monkeypatch.setattr(server, "_metric", lambda *a, **k: None)
+    out = server.local_review()
+    assert "reviewer: openrouter:x/reviewer ($0.0100)" in out
+    assert len(calls["paid"]) == 2 and calls["local"] == []
+    assert calls["paid"][1][0] == server.VERIFY_SYSTEM
+    assert '"verifier": "r"' in out
+
+
+def test_status_shows_paid_review(monkeypatch):
+    monkeypatch.setattr(server.httpx, "get", lambda *a, **k: (_ for _ in ()).throw(server.httpx.HTTPError("down")))
+    monkeypatch.setattr(server, "_paid_reviewer", lambda: (REVIEWER, object()))
+    assert "\npaid review: openrouter:x/reviewer\n" in server.local_status()
+    monkeypatch.setattr(server, "_paid_reviewer", lambda: (None, object()))
+    assert "\npaid review: off (no review_paid in settings)\n" in server.local_status()

@@ -69,12 +69,13 @@ def paid_chat(
     env: Mapping[str, str],
     post: Post,
     num_predict: int,
+    caller: str = "coder",
 ) -> dict[str, Any]:
     """Execute one ledger-backed OpenRouter call and return an Ollama-shaped dict."""
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     run_cfg = replace(cfg, max_tokens=min(cfg.max_tokens, num_predict))
     t0 = time.monotonic()
-    c = call_paid(messages, run_cfg, ledger, env, post, estimate_tokens(system + user), "coder")
+    c = call_paid(messages, run_cfg, ledger, env, post, estimate_tokens(system + user), caller)
     wall = time.monotonic() - t0
     return {
         "model": paid_model_name(cfg),

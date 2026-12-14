@@ -11,6 +11,7 @@
   cli.py fix     --task-file spec.md --target ...                # check+fix loop on existing files
   cli.py review --base main [--focus-file spec.md] [--context docs/DESIGN.md]
   cli.py ask    "question" [--context file]
+  cli.py image  jobs.jsonl [--max-usd 5] [--manual]  # image batch; outputs relative to the jobs file
 """
 import argparse
 import sys
@@ -20,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import server  # noqa: E402
 
 ap = argparse.ArgumentParser()
-ap.add_argument("cmd", choices=["status", "code", "iterate", "fix", "review", "ask"])
+ap.add_argument("cmd", choices=["status", "code", "iterate", "fix", "review", "ask", "image"])
 ap.add_argument("prompt", nargs="?", default="")
 ap.add_argument("--task-file")
 ap.add_argument("--focus-file")
@@ -30,6 +31,8 @@ ap.add_argument("--base", default="main")
 ap.add_argument("--allow-other-files", action="store_true")
 ap.add_argument("--rounds", type=int, default=4)
 ap.add_argument("--test-filter", action="append", default=[])
+ap.add_argument("--max-usd", type=float)
+ap.add_argument("--manual", action="store_true")
 a = ap.parse_args()
 
 if a.cmd == "status":
@@ -43,5 +46,7 @@ elif a.cmd in ("iterate", "fix"):
 elif a.cmd == "review":
     focus = Path(a.focus_file).read_text() if a.focus_file else a.prompt
     print(server.local_review(a.base, focus, a.context))
+elif a.cmd == "image":
+    print(server.image_run(Path(a.prompt), a.max_usd, a.manual))
 else:
     print(server.local_ask(a.prompt, a.context))

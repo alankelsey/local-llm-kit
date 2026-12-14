@@ -23,6 +23,7 @@ ollama pull qwen3.8:27b            # default coder (~29 GB with a 256k context)
 # optional paid fallback: OPENROUTER_API_KEY=... in ~/.config/local-llm/openrouter.env (chmod 600), and in settings.json:
 #   "coder_paid": {"model": "anthropic/claude-haiku-5.5", "prompt_per_m": 0.10, "completion_per_m": 0.50}
 #   "review_paid": {"model": "openai/gpt-6.2-sol", "prompt_per_m": 2.0, "completion_per_m": 10.0}   # paid local_review
+#   "image_paid": {"model": "google/gemini-nano-banana-3", "run_cap_usd": 10.0}   # image_generate / llm image
 # optional local fallback instead/also: ollama pull qwen3.5:122b-a10b && llm fallback qwen3.5:122b-a10b
 llm up                             # spread Ollama over the GPUs (sudo once) and preload the model
 claude plugin marketplace add alankelsey/local-llm-kit

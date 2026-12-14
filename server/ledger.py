@@ -14,6 +14,12 @@ DAY_TZ = "America/Boise"
 DEFAULT_CAP_USD = 5.0
 _EPS = 1e-9
 
+
+def pool_for(caller: str) -> str:
+    """Return the spending pool name for a caller."""
+    return "image" if caller == "image" else "text"
+
+
 _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS reservations ("
     " id TEXT PRIMARY KEY,"
@@ -22,7 +28,9 @@ _SCHEMA = (
     " reserved REAL NOT NULL,"
     " actual REAL,"
     " settled INTEGER NOT NULL DEFAULT 0,"
-    " created TEXT NOT NULL)"
+    " created TEXT NOT NULL,"
+    " pool TEXT NOT NULL DEFAULT 'text',"
+    " run TEXT)"
 )
 
 
@@ -43,12 +51,23 @@ def _utcnow() -> datetime:
 
 
 def _day_total(db: sqlite3.Connection, day: str) -> float:
-    """Sum of effective costs (actual if settled with known cost, else reserved)."""
+    """Sum of effective costs for the text pool on a given day."""
     row = db.execute(
         "SELECT COALESCE(SUM(CASE WHEN settled = 1 AND actual IS NOT NULL"
         " THEN actual ELSE reserved END), 0)"
-        " FROM reservations WHERE day = ?",
+        " FROM reservations WHERE day = ? AND pool = 'text'",
         (day,),
+    ).fetchone()
+    return float(row[0]) if row else 0.0
+
+
+def _effective_sum(db: sqlite3.Connection, where: str, args: tuple) -> float:
+    """Effective sum of rows matching *where* with the given *args*."""
+    row = db.execute(
+        "SELECT COALESCE(SUM(CASE WHEN settled = 1 AND actual IS NOT NULL"
+        " THEN actual ELSE reserved END), 0)"
+        f" FROM reservations WHERE {where}",
+        args,
     ).fetchone()
     return float(row[0]) if row else 0.0
 
@@ -72,28 +91,52 @@ class Ledger:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
         db.execute(_SCHEMA)
+        cols = {r[1] for r in db.execute("PRAGMA table_info(reservations)")}
+        for name, ddl in (("pool", "pool TEXT NOT NULL DEFAULT 'text'"), ("run", "run TEXT")):
+            if name not in cols:
+                try:
+                    db.execute(f"ALTER TABLE reservations ADD COLUMN {ddl}")
+                except sqlite3.OperationalError as e:  # another process added it first
+                    if "duplicate column" not in str(e):
+                        raise
         return db
 
     # -- public API -----------------------------------------------------------
 
-    def reserve(self, amount_usd: float, caller: str) -> str | None:
-        """Reserve *amount_usd* against today's cap.  Returns a reservation id or None."""
+    def reserve(
+        self,
+        amount_usd: float,
+        caller: str,
+        run: str | None = None,
+        run_cap_usd: float | None = None,
+    ) -> str | None:
+        """Reserve *amount_usd* against the appropriate pool.  Returns a reservation id or None."""
         if amount_usd <= 0:
             raise ValueError(f"amount_usd must be positive, got {amount_usd!r}")
+        if run_cap_usd is not None and not run:
+            raise ValueError("run_cap_usd requires a run id")
         with closing(self._connect()) as db:
             try:
                 db.execute("BEGIN IMMEDIATE")
+                pool = pool_for(caller)
                 day = day_key(self.now())
-                total = _day_total(db, day)
-                if total + amount_usd > self.cap_usd + _EPS:
-                    db.execute("ROLLBACK")
-                    return None
+                if pool == "text":
+                    total = _day_total(db, day)
+                    if total + amount_usd > self.cap_usd + _EPS:
+                        db.execute("ROLLBACK")
+                        return None
+                else:
+                    if run_cap_usd is not None:
+                        rt = _effective_sum(db, "run = ?", (run,))
+                        if rt + amount_usd > run_cap_usd + _EPS:
+                            db.execute("ROLLBACK")
+                            return None
                 rid = uuid.uuid4().hex
                 db.execute(
                     "INSERT INTO reservations"
-                    " (id, day, caller, reserved, actual, settled, created)"
-                    " VALUES (?, ?, ?, ?, NULL, 0, ?)",
-                    (rid, day, caller, amount_usd, self.now().isoformat()),
+                    " (id, day, caller, reserved, actual, settled, created, pool, run)"
+                    " VALUES (?, ?, ?, ?, NULL, 0, ?, ?, ?)",
+                    (rid, day, caller, amount_usd, self.now().isoformat(), pool, run),
                 )
                 db.execute("COMMIT")
                 return rid
@@ -139,3 +182,13 @@ class Ledger:
     def remaining(self) -> float:
         """How much of today's cap is still available (never negative)."""
         return max(0.0, self.cap_usd - self.spent_today())
+
+    def run_total(self, run: str) -> float:
+        """Effective sum of all reservations belonging to *run*."""
+        with closing(self._connect()) as db:
+            return _effective_sum(db, "run = ?", (run,))
+
+    def pool_total(self, pool: str) -> float:
+        """All-time effective sum of all reservations in *pool*."""
+        with closing(self._connect()) as db:
+            return _effective_sum(db, "pool = ?", (pool,))

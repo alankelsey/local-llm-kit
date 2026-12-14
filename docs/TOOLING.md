@@ -54,6 +54,18 @@ The items below target those failure modes first.
   second-pass verifier to that OpenRouter model (same JSON contract and evidence check, ledger caller `review`), and
   falls back to the local model without a key, over budget or on a provider error. Bake-off: openrouter-pipeline
   `work/08b-review-bakeoff.md`.
+- **Images (W14, 2026-12-14):** with `image_paid` in settings (`model`, optional `reserve_usd` 0.25,
+  `run_cap_usd` 10, `resolution` "1K", `timeout_s` 300), the MCP tool `image_generate` and `llm image jobs.jsonl
+  [--max-usd N] [--manual]` call OpenRouter's `POST /api/v1/images`.
+  - Each PNG is written with a `.png.json` record beside it: model, prompt, settings, references and the cost from
+    `usage.cost`.
+  - Image spend is its own ledger pool (`pool = 'image'`), outside the $5/day text pool and with no daily cap. It is
+    capped per run instead: one run per MCP session, and a new run for each `llm image` call (`--max-usd` overrides the
+    cap).
+  - A batch skips jobs whose output exists, so running it again resumes the set. `--manual` writes a paste-in page
+    (`jobs.jsonl.md`) and calls nothing.
+  - Failed calls settle at $0, because OpenRouter bills only delivered images.
+  - Plan: openrouter-pipeline `work/14-image-route.md`.
 - **Local fallback model (now opt-in):** then, only if `fallback_model` is set, that model gets 3 more rounds, then
   Claude. The default used to be `qwen3.5:122b-a10b`. Set `"fallback_model"` in
   `.dev/local-llm.json` or `LOCAL_FALLBACK_MODEL` (`""` = off); `local_iterate(fallback=False)` skips it per call.

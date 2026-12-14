@@ -17,6 +17,8 @@ import os
 import re
 import subprocess
 import time
+from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
@@ -36,6 +38,8 @@ from escalation import (
 )
 from coder_paid import coder_paid_config, is_paid_model, paid_chat, paid_eligible, paid_model_name
 from ledger import Ledger
+from images import ImageConfig, generate_image, image_config, image_status
+from image_jobs import Job, batch_summary, load_jobs, manual_page, pending, run_batch, run_id
 from openrouter import ProviderError, httpx_post
 from paid import PaidConfig, ledger_path
 from review_paid import paid_review_chat, review_paid_config
@@ -132,6 +136,24 @@ def _paid_env() -> dict[str, str]:
 def _paid_coder() -> tuple[PaidConfig | None, Ledger]:
     """The paid coder config (settings "coder_paid", None when unset) and the shared spending ledger."""
     return coder_paid_config(_project_settings(ROOT)), Ledger(ledger_path(os.environ, Path.home()))
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+_IMAGE_RUN = run_id(_utcnow())  # one image run per MCP session
+
+
+def _paid_images() -> tuple[ImageConfig | None, Ledger]:
+    """The image config (settings "image_paid", None when unset) and the shared spending ledger."""
+    return image_config(_project_settings(ROOT)), Ledger(ledger_path(os.environ, Path.home()))
+
+
+def _image_gen(cfg: ImageConfig, ledger: Ledger, run: str):
+    """A one-argument generator for run_batch: generate_image with this config, ledger, key and run."""
+    env = _paid_env()
+    return lambda req: generate_image(req, cfg, ledger, env, httpx_post, run)
 
 
 def _paid_reviewer() -> tuple[PaidConfig | None, Ledger]:
@@ -978,13 +1000,59 @@ def local_status() -> str:
     )
     rcfg, _ = _paid_reviewer()
     review_line = f"paid review: {paid_model_name(rcfg)}" if rcfg is not None else "paid review: off (no review_paid in settings)"
+    icfg, iledger = _paid_images()
+    image_line = image_status(icfg, iledger.run_total(_IMAGE_RUN), iledger.pool_total("image")) if icfg is not None else image_status(None, 0.0, 0.0)
     sf = settings_path(ROOT)
     state = "present" if sf.exists() else "absent"
     return (
         f"configured model: {s['model']} num_ctx={s['num_ctx']} fallback={fb}\nsettings: {sf} ({state})\n"
-        + paid_line + "\n" + review_line + "\n"
+        + paid_line + "\n" + review_line + "\n" + image_line + "\n"
         + "\n".join(models) + "\n" + vram + f"\nproject: {ROOT} (config {'present' if (ROOT / '.claude/local-llm.json').exists() else 'defaults'})"
     )
+
+
+@mcp.tool()
+def image_generate(
+    prompt: str,
+    out_path: str,
+    references: list[str] | None = None,
+    aspect_ratio: str | None = None,
+    background: str | None = None,
+    markup: str | None = None,
+) -> str:
+    """Generate one image with the OpenRouter image model (settings "image_paid") and write it inside the repo.
+
+    out_path, references and markup are repo-relative paths. Writes out_path (PNG) and out_path + ".json"
+    (model, prompt, settings, cost). Spend counts against this session's image run cap, never the $5/day
+    text budget. Overwrites an existing out_path.
+    """
+    cfg, ledger = _paid_images()
+    if cfg is None:
+        return "image_generate: off (no image_paid in settings)"
+    job = Job(out=out_path, prompt=prompt, references=tuple(references or ()), aspect_ratio=aspect_ratio, background=background, markup=markup)
+    report = run_batch([job], ROOT, _image_gen(cfg, ledger, _IMAGE_RUN), cfg)
+    summary = batch_summary(report, ledger.run_total(_IMAGE_RUN), cfg.run_cap_usd)
+    if out_path in report.done:
+        summary = summary.replace(f"wrote {out_path}", f"wrote {out_path} (${report.spent_usd:.4f})")
+    return summary
+
+
+def image_run(jobs_path: Path, max_usd: float | None = None, manual: bool = False) -> str:
+    """CLI batch: run the pending jobs of a JSONL file; outputs are relative to the file's folder."""
+    root = jobs_path.parent
+    jobs = pending(load_jobs(jobs_path), root)
+    if manual:
+        page = jobs_path.with_name(jobs_path.name + ".md")
+        page.write_text(manual_page(jobs))
+        return f"wrote {page} ({len(jobs)} jobs)"
+    cfg, ledger = _paid_images()
+    if cfg is None:
+        return "image run: off (no image_paid in settings)"
+    if max_usd is not None:
+        cfg = replace(cfg, run_cap_usd=max_usd)
+    run = run_id(_utcnow())
+    report = run_batch(jobs, root, _image_gen(cfg, ledger, run), cfg)
+    return f"{run}\n" + batch_summary(report, ledger.run_total(run), cfg.run_cap_usd)
 
 
 if __name__ == "__main__":

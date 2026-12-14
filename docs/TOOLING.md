@@ -50,6 +50,10 @@ The items below target those failure modes first.
 - **Paid fallback before Claude (W07a, 2026-12-11):** when the configured model ends STUCK / STILL FAILING,
   `local_iterate` first gives the paid OpenRouter coder (`coder_paid` in settings; `anthropic/claude-haiku-5.5` won the
   bake-off in openrouter-pipeline `work/08-bakeoff-results-2026-12-11.md`) 2 rounds through the shared ledger.
+- **Paid review (W07b, 2026-12-12):** with `review_paid` in settings, `local_review` sends the review and the
+  second-pass verifier to that OpenRouter model (same JSON contract and evidence check, ledger caller `review`), and
+  falls back to the local model without a key, over budget or on a provider error. Bake-off: openrouter-pipeline
+  `work/08b-review-bakeoff.md`.
 - **Local fallback model (now opt-in):** then, only if `fallback_model` is set, that model gets 3 more rounds, then
   Claude. The default used to be `qwen3.5:122b-a10b`. Set `"fallback_model"` in
   `.dev/local-llm.json` or `LOCAL_FALLBACK_MODEL` (`""` = off); `local_iterate(fallback=False)` skips it per call.

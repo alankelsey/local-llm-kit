@@ -68,6 +68,9 @@ The project's checks, code map roots, import aliases and conventions file come f
 
 ## 5. Review
 - `git add -A`, then `local_review(base="main", focus=<spec>, context_files=[<design docs>])`.
+- With `review_paid` in settings (an OpenRouter model), the review and the verifier run there, within the shared
+  ledger (caller `review`); without a key, over budget or on a provider error it falls back to the local model. The
+  first output line `reviewer: …` says which ran.
 - Only confirmed findings come back (evidence check + second-pass verifier). Still verify each one yourself;
   route real ones to `local_iterate` as a fix task.
 

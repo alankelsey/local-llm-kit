@@ -38,6 +38,8 @@ from coder_paid import coder_paid_config, is_paid_model, paid_chat, paid_eligibl
 from ledger import Ledger
 from openrouter import ProviderError, httpx_post
 from paid import PaidConfig, ledger_path
+from review_paid import paid_review_chat, review_paid_config
+from router_rules import estimate_tokens
 from project import _settings as _project_settings, check_command, load_project, settings_path
 
 
@@ -130,6 +132,27 @@ def _paid_env() -> dict[str, str]:
 def _paid_coder() -> tuple[PaidConfig | None, Ledger]:
     """The paid coder config (settings "coder_paid", None when unset) and the shared spending ledger."""
     return coder_paid_config(_project_settings(ROOT)), Ledger(ledger_path(os.environ, Path.home()))
+
+
+def _paid_reviewer() -> tuple[PaidConfig | None, Ledger]:
+    """The paid reviewer config (settings "review_paid", None when unset) and the shared spending ledger."""
+    return review_paid_config(_project_settings(ROOT)), Ledger(ledger_path(os.environ, Path.home()))
+
+
+def _review_chat(system: str, user: str, fmt: dict, temperature: float) -> tuple[dict, str]:
+    """One review or verify call: the paid reviewer when configured and within budget, else the local model; returns (data, route note)."""
+    cfg, ledger = _paid_reviewer()
+    env = _paid_env()
+    ok, why = paid_eligible(cfg, env, ledger, estimate_tokens(system + user))
+    if ok and cfg is not None:
+        try:
+            data = paid_review_chat(system, user, fmt, cfg, ledger, env, httpx_post)
+            return data, f"{data.get('model', '')} (${data.get('_cost_usd') or 0.0:.4f})"
+        except ProviderError as e:
+            note = f"local (paid review failed: {e})"
+    else:
+        note = f"local (paid review: {why})"
+    return _chat(system, user, fmt=fmt, temperature=temperature, num_predict=NUM_PREDICT), note
 
 
 mcp = FastMCP("local-llm")
@@ -832,14 +855,14 @@ def local_review(base: str = "main", focus: str = "", context_files: list[str] |
         ]
         if s
     )
-    data = _chat(REVIEW_SYSTEM, prompt, fmt=REVIEW_SCHEMA, temperature=0.2, num_predict=NUM_PREDICT)
+    data, route = _review_chat(REVIEW_SYSTEM, prompt, REVIEW_SCHEMA, 0.2)
     log = _log("review", prompt, data)
     content = data.get("message", {}).get("content", "")
     kept, dropped = _check_evidence(content)
     confirmed, rejected = _verify_findings(kept, focus)
     _metric("review", data, {"raw": len(kept) + len(dropped), "confirmed": len(confirmed)})
     return (
-        f"{_stats(data)}\nlog: {log}\n"
+        f"reviewer: {route}\n{_stats(data)}\nlog: {log}\n"
         f"dropped {len(dropped)} finding(s) whose evidence line is not in the file: "
         f"{'; '.join(dropped) or '-'}\n"
         f"rejected {len(rejected)} finding(s) on re-check: {'; '.join(rejected) or '-'}\n"
@@ -872,7 +895,7 @@ def _verify_findings(findings: list[dict], focus: str) -> tuple[list[dict], list
             (f"<spec>\n{focus}\n</spec>\n\n" if focus else "")
             + f"{file_text}\n\n<claim>\n{json.dumps(claim, indent=2)}\n</claim>"
         )
-        data = _chat(VERIFY_SYSTEM, user, fmt=VERIFY_SCHEMA, temperature=0.1, num_predict=NUM_PREDICT)
+        data, _ = _review_chat(VERIFY_SYSTEM, user, VERIFY_SCHEMA, 0.1)
         try:
             verdict = json.loads(data.get("message", {}).get("content", ""))
         except json.JSONDecodeError:
@@ -953,11 +976,13 @@ def local_status() -> str:
         if cfg is not None
         else "paid fallback: off (no coder_paid in settings)"
     )
+    rcfg, _ = _paid_reviewer()
+    review_line = f"paid review: {paid_model_name(rcfg)}" if rcfg is not None else "paid review: off (no review_paid in settings)"
     sf = settings_path(ROOT)
     state = "present" if sf.exists() else "absent"
     return (
         f"configured model: {s['model']} num_ctx={s['num_ctx']} fallback={fb}\nsettings: {sf} ({state})\n"
-        + paid_line + "\n"
+        + paid_line + "\n" + review_line + "\n"
         + "\n".join(models) + "\n" + vram + f"\nproject: {ROOT} (config {'present' if (ROOT / '.claude/local-llm.json').exists() else 'defaults'})"
     )
 

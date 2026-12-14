@@ -6,6 +6,7 @@
 #   llm restore          back to per-card mode via $GPU_SERVICES/install.sh
 #   llm model M [ctx]    set the default model (and context) and preload it
 #   llm fallback M|off   set the fallback model ("off" disables it)
+#   llm image J [--max-usd N] [--manual]  run image jobs (JSONL); --manual writes a paste-in page
 
 set -euo pipefail
 
@@ -92,6 +93,8 @@ case ${1:-status} in
     fi
     save_settings
     echo "fallback set to: ${FALLBACK:-off}" ;;
+  image)
+    shift; exec uv run --script "$KIT/server/cli.py" image "$@" ;;
   *)
-    sed -n '2,9p' "$0"; exit 1 ;;
+    sed -n '2,10p' "$0"; exit 1 ;;
 esac
